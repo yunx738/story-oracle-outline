@@ -2,6 +2,7 @@
 // 作用：正文与权威索引走酒馆 /api/files；失败时降级 IndexedDB / localStorage。
 // 同页写操作串行，只有持久化成功才发布缓存；不由旧列表缺项推断删除。
 import { DEFAULT_TEMPLATE, LOG_PREFIX, STORAGE_KEY, TEMPLATE_SERVER_FILE_PREFIX, TEMPLATE_SERVER_INDEX_FILE, TEMPLATE_SERVER_INDEX_KEY } from './constants.js';
+import { ALL_BUILTIN_TEMPLATES, ensureBuiltinTemplates } from './builtin-templates.js';
 
 export const STORAGE_TIER = { SERVER: 'server', IDB: 'idb', LOCAL: 'local' };
 const STORAGE_TIMEOUT_MS = 15000;
@@ -92,9 +93,7 @@ function normalizeTemplates(value) {
 }
 
 function withDefault(templates, errors = []) {
-  const result = copyTemplates(templates);
-  if (!result.some((item) => item.id === 'default') && !errors.some((item) => item.id === 'default')) result.unshift({ ...DEFAULT_TEMPLATE });
-  return result;
+  return ensureBuiltinTemplates(copyTemplates(templates), errors);
 }
 
 function readLocalAll() {
@@ -412,9 +411,14 @@ export function initTemplateStorage() {
       const state = await loadServerIndex(controller.signal);
       const snapshot = await readServerAll(state.index, controller.signal);
       const ids = new Set(state.index.map((item) => item.id));
-      // 仅按明确新增提交旧版迁移项；不回写整表或清理未读取的条目。
+      // 仅按明确新增提交旧版迁移项与缺失的内置模板；不回写整表或清理未读取的条目。
       const additions = fallback.filter((item) => !ids.has(item.id));
-      if (!ids.has('default') && !additions.some((item) => item.id === 'default')) additions.unshift({ ...DEFAULT_TEMPLATE });
+      for (const builtin of ALL_BUILTIN_TEMPLATES) {
+        if (!ids.has(builtin.id) && !additions.some((item) => item.id === builtin.id)) {
+          if (builtin.id === 'default') additions.unshift({ ...builtin });
+          else additions.push({ ...builtin });
+        }
+      }
       const templates = [...snapshot.templates, ...additions];
       if (additions.length || state.state === 'absent') {
         const result = await commitServer(additions.map((template) => ({ kind: 'add', template })), templates, controller.signal, state.index);

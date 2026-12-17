@@ -3,12 +3,13 @@
 // 这里只编排模块，不承载具体业务实现。
 import { LOG_PREFIX, OUTLINE_DEFAULT_SYSTEM_PROMPT, REQUIRED_API_VERSION } from './constants.js';
 import { buildOutlineSend } from './prompt.js';
-import { buildOutlineBar, refreshOutlineBarTemplates } from './ui.js';
+import { buildOutlineBar, refreshOutlineBarConnections, refreshOutlineBarLore, refreshOutlineBarTemplates } from './ui.js';
 import { registerMessageActions } from './message-actions.js';
 import { setStoryOracleApi } from './outline-inject.js';
 import { migrateFinalModeState } from './migrate-final-mode.js';
 import { initTemplateStorage } from './storage.js';
 import { createOutlineModeCompat } from './mode-compat.js';
+import { installAutoTakeover } from './auto-takeover.js';
 
 export function registerOutlinePlugin(api) {
   if (!api || typeof api.isCompatible !== 'function' || !api.isCompatible(REQUIRED_API_VERSION)) {
@@ -54,6 +55,10 @@ export function registerOutlinePlugin(api) {
   registerMessageActions(api);
   injectOutlineSysPrompt(api);
   injectOutlineModeRoom(api);
+  installAutoTakeover(api);
+  try {
+    api.events?.on?.('connections-change', () => refreshOutlineBarConnections(api));
+  } catch { /* ignore */ }
   // 冷启动恢复大纲时，注册回调可能早于独立房间补丁，补丁就绪后再幂等确认一次。
   if (document.getElementById('so-window')?.classList.contains('so-outline-on')) enterOutline();
   console.log(LOG_PREFIX + '已通过 StoryOracleAPI v' + api.version + ' 挂载大纲模式。');
@@ -107,8 +112,10 @@ function injectOutlineModeRoom(api) {
 }
 
 function syncOutlineModeRoom(api) {
-  // 进入大纲模式时 bar 已挂载可见：兜底刷新模板下拉（覆盖存储异步初始化晚于 bar 构建的情况）。
+  // 进入大纲模式时 bar 已挂载可见：兜底刷新模板下拉、模型连接下拉与 LoreCodex 书库状态。
   try { refreshOutlineBarTemplates(); } catch (e) { /* ignore */ }
+  try { refreshOutlineBarConnections(api); } catch (e) { /* ignore */ }
+  try { void refreshOutlineBarLore(); } catch (e) { /* ignore */ }
   if (!api.unsafe || typeof api.unsafe.eval !== 'function') return null;
   try {
     return api.unsafe.eval('syncConvoStream(); convoStreamKey');

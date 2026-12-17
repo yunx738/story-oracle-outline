@@ -7,6 +7,9 @@ import { initTemplateStorage } from './storage.js';
 import { buildPlotGuideSection, getPlotGuideBookName, loadEnabledPlotGuides, stripPlotGuide } from './plot-guide-context.js';
 import { getOutlineModeState } from './mode-compat.js';
 import { getOutlinePresetState, outlinePresetStatusText } from './preset-status.js';
+import { getOutlinePluginSettings } from './settings.js';
+import { extractTagNameFromTemplate } from './tags.js';
+import { buildIndependentReviewMessages, buildLoreOrchestrationSection, gatherLoreContextWithActiveTools, patchDirectiveForPreAndTag, readFateDirectorActiveArc } from './orchestrator.js';
 import { showToast } from './toast.js';
 
 // 内置破限的正文是本体模块内部的冻结常量（BUILTIN_JB_CORE / BUILTIN_JB_TAIL），不在酒馆
@@ -190,19 +193,20 @@ function reportContextWarnings(warnings) {
   }
 }
 
-export async function buildOutlineSend(userText, ctx, api) {
+export async function buildOutlineRequestBundle(userText, ctx, api, { signal = null, forBackground = false, onStatus = null } = {}) {
   // 先固定本次发送目标，防止初始化ready事件将选择回退后悄悄换用模板。
   const templateId = selectedTemplateId();
   const input = String(userText || '');
-  const includeHistory = !!document.getElementById('so-outline-include-all-chat')?.checked;
-  const includeGuides = !!document.getElementById('so-outline-include-plot-guides')?.checked;
-  const usePreset = !!document.getElementById('so-outline-use-preset')?.checked;
+  const includeHistory = !forBackground && !!globalThis.document?.getElementById?.('so-outline-include-all-chat')?.checked;
+  const includeGuides = forBackground || !!globalThis.document?.getElementById?.('so-outline-include-plot-guides')?.checked;
+  const usePreset = !!globalThis.document?.getElementById?.('so-outline-use-preset')?.checked;
   const target = targetIdentity(ctx);
   const mode = getOutlineModeState();
   const warnings = [];
   let history = includeHistory ? historySnapshot(input, api, mode, warnings) : [];
   const isCurrent = () => {
     try {
+      if (forBackground) return isSameTarget(target, api.context.getContext?.() || ctx);
       const currentMode = getOutlineModeState();
       return currentMode.active && currentMode.generation === mode.generation &&
         isSameTarget(target, api.context.getContext?.() || ctx);
@@ -212,63 +216,94 @@ export async function buildOutlineSend(userText, ctx, api) {
   const guideContext = { name2: target?.name, characterId: target?.characterId, groupId: target?.groupId,
     characters: target?.characterId !== null ? { [target?.characterId]: { name: ctx?.characters?.[target?.characterId]?.name } } : {} };
   await initTemplateStorage();
-  if (selectedTemplateId() !== templateId) throw new Error('等待期间大纲模板选择已变化，请重新选择模板后重试');
+  if (!forBackground && selectedTemplateId() !== templateId) throw new Error('等待期间大纲模板选择已变化，请重新选择模板后重试');
+  const template = getTemplate(templateId);
+  const tagName = (template && extractTagNameFromTemplate(template.content)) || 'plot_outline';
   const settings = api.context.getSettings();
+  const pluginSettings = getOutlinePluginSettings(ctx);
   const preset = usePreset ? getOutlinePresetState(settings) : null;
   if (preset && ['missing', 'blocked'].includes(preset.kind)) warnings.push(outlinePresetStatusText(preset));
-  const parts = [getOutlineDirective(api, templateId)];
 
+  let directive = getOutlineDirective(api, templateId);
+  // 若不走两步独立复核，直接在单次编写指令里启用「先 pre 五点审纲、后大纲标签」规则。
+  if (!pluginSettings.independentAudit) {
+    directive = patchDirectiveForPreAndTag(directive, tagName);
+  }
+  const parts = [directive];
+
+  let transcript = '';
+  try {
+    const t = api.context.buildTranscript(ctx);
+    if (t) transcript = t;
+  } catch (e) {
+    console.warn(LOG_PREFIX + '构建故事对话记录失败:', e);
+  }
+
+  // 主动由大纲模型向 LoreCodex 司书检索模型发起全书原著检索
+  const { loreCtx, activeLookupText, corpusName, toolCallsExecuted, trace } = await gatherLoreContextWithActiveTools({
+    api,
+    userText: input,
+    transcript,
+    ctx,
+    lookaheadSteps: pluginSettings.lookaheadSteps,
+    signal,
+    onStatus,
+  });
+  const fateArc = readFateDirectorActiveArc(ctx);
+  const loreSection = buildLoreOrchestrationSection(loreCtx, { templateId, fateArc, activeLookupText });
+  if (loreSection) parts.push(loreSection);
+
+  let cardSection = '';
   try {
     if (settings && settings.includeCard) {
       const card = api.context.buildCardSection(ctx);
-      if (card) parts.push(card);
+      if (card) { cardSection = card; parts.push(card); }
     }
   } catch (e) {
     console.warn(LOG_PREFIX + '构建角色卡上下文失败:', e);
   }
 
+  let mvuStat = '';
   try {
     if (!settings || settings.chatIncludeStat !== false) {
       const stat = await loadMvuStatSection();
-      if (stat) parts.push('=== 当前变量状态（stat_data，来自 MVU —— 剧情推进到此刻的实时数值）===\n' + stat);
+      if (stat) { mvuStat = stat; parts.push('=== 当前变量状态（stat_data，来自 MVU —— 剧情推进到此刻的实时数值）===\n' + stat); }
     }
   } catch (e) {
     console.warn(LOG_PREFIX + '构建变量状态上下文失败:', e);
   }
 
   const guides = includeGuides ? await loadEnabledPlotGuides(guideContext, { isCurrent }) : null;
-  if (guides?.warning) warnings.push(guides.warning);
+  if (!forBackground && guides?.warning) warnings.push(guides.warning);
+  let worldInfo = '';
   try {
     const bookName = getPlotGuideBookName(includeGuides ? guideContext : ctx);
     const excludeBooks = bookName ? [bookName] : [];
-    let worldInfo = await api.context.buildWorldInfo({ excludeBooks });
+    let wi = await api.context.buildWorldInfo({ excludeBooks });
     const snapshot = guides && ['ok', 'empty'].includes(guides.status) ? guides.entries : undefined;
     if (!includeGuides || isCurrent()) {
-      worldInfo = await stripPlotGuide(worldInfo, ctx, snapshot, { skipHelpers: includeGuides });
+      wi = await stripPlotGuide(wi, ctx, snapshot, { skipHelpers: includeGuides });
     }
-    if (worldInfo) parts.push('=== 世界书 / 设定 ===\n' + worldInfo);
+    if (wi) { worldInfo = wi; parts.push('=== 世界书 / 设定 ===\n' + wi); }
   } catch (e) {
     console.warn(LOG_PREFIX + '构建世界书上下文失败:', e);
   }
   const guideIndex = parts.length;
 
-  try {
-    const transcript = api.context.buildTranscript(ctx);
-    if (transcript) parts.push('=== 故事对话记录（最新的在最后）===\n' + transcript);
-  } catch (e) {
-    console.warn(LOG_PREFIX + '构建故事对话记录失败:', e);
+  if (transcript) {
+    parts.push('=== 故事对话记录（最新的在最后）===\n' + transcript);
   }
 
   if (includeHistory || includeGuides) {
     if (!isCurrent()) {
       history = [];
       warnings.length = 0;
-      warnings.push('角色、聊天或模式已变化，本次未附带原大纲对话历史及世界书大纲；基础请求仍按现有流程生成。');
+      if (!forBackground) warnings.push('角色、聊天或模式已变化，本次未附带原大纲对话历史及世界书大纲；基础请求仍按现有流程生成。');
     } else if (guides?.status === 'ok') {
       parts.splice(guideIndex, 0, buildPlotGuideSection(guides.entries));
     }
   }
-  reportContextWarnings(warnings);
+  if (!forBackground) reportContextWarnings(warnings);
   const conversation = [...history, { role: 'user', content: input }];
   let system = parts.filter(Boolean).join('\n\n');
   if (ctx && typeof ctx.substituteParams === 'function') {
@@ -279,6 +314,7 @@ export async function buildOutlineSend(userText, ctx, api) {
     }
   }
 
+  let built;
   // 「套用补全预设」勾选时走本体同款消息级组装（保 role，顺序跟快照）。
   if (preset?.kind === 'builtin') {
     const jb = getBuiltinJb(api);
@@ -290,16 +326,75 @@ export async function buildOutlineSend(userText, ctx, api) {
       ];
       const tail = substBlock(ctx, jb.tail);
       if (tail.trim()) messages.push({ role: 'system', content: tail });
-      return { system: '', messages };
+      built = { system: '', messages, connMode: 'outline' };
+    } else {
+      if (!forBackground) reportContextWarnings(['内置预设未能读取，本次只用大纲。']);
+      built = { system, messages: conversation, connMode: 'outline' };
     }
-    const message = '内置预设未能读取，本次只用大纲。';
-    reportContextWarnings([message]);
   } else if (preset?.kind === 'curated') {
     console.log(LOG_PREFIX + '使用补全预设策展快照:', preset.name);
-    return { system: '', messages: assembleCuratedOutline(preset.items, system, conversation, ctx, input) };
+    built = { system: '', messages: assembleCuratedOutline(preset.items, system, conversation, ctx, input), connMode: 'outline' };
+  } else {
+    built = { system, messages: conversation, connMode: 'outline' };
   }
 
-  return { system, messages: conversation };
+  return {
+    ...built,
+    templateId,
+    tagName,
+    templateContent: template?.content || '',
+    loreSection,
+    corpusName,
+    toolCallsExecuted,
+    trace,
+    cardSection,
+    worldInfo,
+    mvuStat,
+    transcript,
+    input,
+    pluginSettings,
+  };
+}
+
+function setLiveStatusText(text) {
+  try {
+    const el = globalThis.document?.getElementById?.('so-outline-auto-status');
+    if (el && typeof text === 'string' && text) el.textContent = text;
+  } catch { /* ignore */ }
+}
+
+export async function buildOutlineSend(userText, ctx, api) {
+  const bundle = await buildOutlineRequestBundle(userText, ctx, api, {
+    forBackground: false,
+    onStatus: setLiveStatusText,
+  });
+  const traceNote = bundle.trace
+    ? `（已调用 LoreCodex 检索${bundle.trace.corpusName ? `《${bundle.trace.corpusName}》` : '原著'}，查询 ${bundle.trace.queries.length} 项、命中 ${bundle.trace.sceneCount} 段原文）`
+    : '';
+  if (bundle.pluginSettings.independentAudit && typeof api?.run === 'function') {
+    setLiveStatusText(`第 1/2 步：正在用大纲编写模型起草初稿…${traceNote}`);
+    // 第1次调用：用「大纲编写模型」(modeId: 'outline') 起草初稿
+    const plannerMessages = bundle.system
+      ? [{ role: 'system', content: bundle.system }, ...bundle.messages]
+      : bundle.messages;
+    const draftOutline = await api.run(plannerMessages, { modeId: 'outline' });
+    setLiveStatusText(`第 2/2 步：独立复核模型正在流式审稿定稿…${traceNote}`);
+    // 第2次调用：交由故事神谕原生流式输出，用「独立复核模型」(connMode: 'outlineAudit') 审稿定稿
+    const auditorMessages = buildIndependentReviewMessages({
+      draftOutline,
+      tagName: bundle.tagName,
+      templateContent: bundle.templateContent,
+      loreSection: bundle.loreSection,
+      cardSection: bundle.cardSection,
+      worldInfo: bundle.worldInfo,
+      mvuStat: bundle.mvuStat,
+      transcript: bundle.transcript,
+      userRequest: bundle.input,
+    });
+    return { system: '', messages: auditorMessages, connMode: 'outlineAudit' };
+  }
+  setLiveStatusText(`大纲编写模型正在流式输出…${traceNote}`);
+  return { system: bundle.system, messages: bundle.messages, connMode: 'outline' };
 }
 
 // 大纲正文在 chatHistory 槽位落位（同本体 placeAdv/placeLore 骨架）：槽前块 → 大纲正文 →

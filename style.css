@@ -302,7 +302,107 @@
   border-color: #3b82f6;
 }
 
+/* 内嵌模型选择、LoreCodex 书库与自动更新大纲控制区 */
+.so-outline-model-box,
+.so-outline-lore-box,
+.so-outline-auto-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+  background: rgba(255, 255, 255, 0.03);
+}
+.so-outline-lore-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.9fr);
+  gap: 6px;
+}
+.so-outline-lore-grid input[type="number"] {
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--SmartThemeBodyColor, #e6e6e6);
+  background-color: var(--black30a, rgba(0, 0, 0, 0.3));
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-family: inherit;
+  font-size: 0.9em;
+}
+.so-outline-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8em;
+  font-weight: 600;
+  opacity: 0.9;
+}
+.so-outline-model-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.so-outline-model-hint {
+  font-size: 0.74em;
+  line-height: 1.45;
+  opacity: 0.72;
+}
+.so-outline-auto-btns {
+  flex-wrap: wrap;
+}
+.so-outline-toggle-btn.is-on {
+  background: color-mix(in srgb, var(--so-outline-accent) 22%, transparent);
+  border-color: var(--so-outline-accent);
+  color: var(--so-outline-accent);
+}
+.so-outline-run-btn {
+  margin-left: auto;
+}
+.so-outline-num-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.so-outline-num-grid input[type="number"] {
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--SmartThemeBodyColor, #e6e6e6);
+  background-color: var(--black30a, rgba(0, 0, 0, 0.3));
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-family: inherit;
+  font-size: 0.9em;
+}
+#so-window .so-content pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow-y: auto;
+}
+#so-window .so-content details.so-lore-trace {
+  margin: 4px 0 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--so-outline-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--so-outline-accent) 7%, transparent);
+  font-size: 0.82em;
+  white-space: pre-line;
+}
+#so-window .so-content details.so-lore-trace summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
 @media (max-width: 600px) {
+  .so-outline-model-grid,
+  .so-outline-lore-grid,
+  .so-outline-num-grid {
+    grid-template-columns: 1fr;
+  }
   .so-outline-row {
     flex-direction: row;
     align-items: center;

@@ -6,10 +6,17 @@ import { getTemplateStorageStatus } from './storage.js';
 import { handleTagFix } from './message-actions.js';
 import { LOG_PREFIX, OUTLINE_INCLUDE_ALL_CHAT_KEY, OUTLINE_INCLUDE_PLOT_GUIDES_KEY } from './constants.js';
 import { notifyOutlineHistoryChanged } from './mode-compat.js';
+import { getOutlinePluginSettings, subscribeOutlineSettings, updateOutlinePluginSettings } from './settings.js';
+import { getAutoTakeoverStatus, runAutoOutlineNow, subscribeAutoTakeoverStatus } from './auto-takeover.js';
+import { getLoreCodexAPI } from './orchestrator.js';
 import { showToast } from './toast.js';
 
 const formStates = new WeakMap();
 let templatesChangedBound = false;
+let boundApi = null;
+let settingsUnsub = null;
+let statusUnsub = null;
+let chatChangedBound = false;
 
 function addOption(select, id, name, disabled = false) {
   const option = document.createElement('option');
@@ -245,6 +252,226 @@ function buildTemplateForm(form) {
   selectEditingTemplate(form, selectedTemplateId()) || selectEditingTemplate(form, getTemplates()[0]?.id);
 }
 
+function fallbackListConnectionOptions(api) {
+  const s = api?.context?.getSettings?.() || {};
+  const ctx = api?.context?.getContext?.() || globalThis.SillyTavern?.getContext?.() || {};
+  const options = [{ value: '', label: '跟主连接一样', group: '' }];
+  for (const p of Array.isArray(s.connPresets) ? s.connPresets : []) {
+    if (p && typeof p.name === 'string' && p.name) {
+      const model = p.model ? ` (${p.model})` : '';
+      options.push({ value: 'saved:' + p.name, label: p.name + model, group: 'saved' });
+    }
+  }
+  const profiles = ctx?.extensionSettings?.connectionManager?.profiles;
+  for (const p of Array.isArray(profiles) ? profiles : []) {
+    if (p && p.id) {
+      const model = p.model ? ` (${p.model})` : '';
+      options.push({ value: 'profile:' + p.id, label: String(p.name || p.id) + model, group: 'profile' });
+    }
+  }
+  const mainSummary = s.model || s.directModel || '神谕主连接';
+  return { mainSummary, outlineSummary: mainSummary, options };
+}
+
+function readConnectionCatalog(api) {
+  try {
+    if (typeof api?.connections?.listOptions === 'function') {
+      const data = api.connections.listOptions();
+      if (data && Array.isArray(data.options)) return data;
+    }
+  } catch { /* ignore */ }
+  return fallbackListConnectionOptions(api);
+}
+
+function getModeConnValue(api, modeId) {
+  try {
+    if (typeof api?.connections?.getModeSelection === 'function') {
+      return String(api.connections.getModeSelection(modeId) || '');
+    }
+    const s = api?.context?.getSettings?.();
+    return String(s?.modeConnSel?.[modeId] || '');
+  } catch {
+    return '';
+  }
+}
+
+function setModeConnValue(api, modeId, value) {
+  try {
+    if (typeof api?.connections?.setModeSelection === 'function') {
+      api.connections.setModeSelection(modeId, value || '');
+      return;
+    }
+    const s = api?.context?.getSettings?.();
+    if (s && typeof s === 'object') {
+      s.modeConnSel ??= {};
+      s.modeConnSel[modeId] = value || '';
+    }
+  } catch (e) {
+    console.warn(LOG_PREFIX + '保存大纲模型选择失败:', e);
+  }
+}
+
+function populateConnectionSelect(select, catalog, { followLabel, currentValue }) {
+  if (!select) return;
+  select.innerHTML = '';
+  addOption(select, '', followLabel);
+  const groups = [
+    ['saved', '神谕连接存档'],
+    ['profile', '酒馆的连接配置文件'],
+  ];
+  for (const [groupKey, groupLabel] of groups) {
+    const items = (catalog.options || []).filter((item) => item && item.group === groupKey);
+    if (!items.length) continue;
+    const og = document.createElement('optgroup');
+    og.label = groupLabel;
+    for (const item of items) {
+      const opt = document.createElement('option');
+      opt.value = item.value;
+      opt.textContent = item.label;
+      og.appendChild(opt);
+    }
+    select.appendChild(og);
+  }
+  if (currentValue && !(catalog.options || []).some((item) => item.value === currentValue)) {
+    addOption(select, currentValue, currentValue + '（已失效）');
+  }
+  select.value = currentValue || '';
+}
+
+export function refreshOutlineBarConnections(api = boundApi, root = globalThis.document) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const activeApi = api || boundApi || globalThis.StoryOracleAPI;
+  const outlineSel = root.querySelector('#so-outline-conn-select');
+  const auditSel = root.querySelector('#so-outline-audit-conn-select');
+  if (!outlineSel && !auditSel) return;
+  const catalog = readConnectionCatalog(activeApi);
+  const mainSummary = catalog.mainSummary || '神谕主连接';
+  populateConnectionSelect(outlineSel, catalog, {
+    followLabel: `跟神谕主连接（当前：${mainSummary}）`,
+    currentValue: getModeConnValue(activeApi, 'outline'),
+  });
+  populateConnectionSelect(auditSel, catalog, {
+    followLabel: '跟大纲编写模型一样',
+    currentValue: getModeConnValue(activeApi, 'outlineAudit'),
+  });
+}
+
+export async function refreshOutlineBarLore(root = globalThis.document) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const corpusSel = root.querySelector('#so-outline-lore-corpus');
+  const maxOrderInput = root.querySelector('#so-outline-lore-maxorder');
+  const statusEl = root.querySelector('#so-outline-lore-status');
+  const refreshBtn = root.querySelector('#so-outline-lore-refresh');
+  if (!corpusSel && !statusEl) return;
+
+  const loreApi = getLoreCodexAPI();
+  if (!loreApi) {
+    if (corpusSel) {
+      corpusSel.innerHTML = '';
+      addOption(corpusSel, '', '未检测到 LoreCodex 扩展', true);
+      corpusSel.disabled = true;
+    }
+    if (maxOrderInput) {
+      maxOrderInput.value = '';
+      maxOrderInput.disabled = true;
+    }
+    if (refreshBtn) refreshBtn.disabled = false;
+    if (statusEl) statusEl.textContent = '未检测到 LoreCodex 扩展（仅按当前角色卡与世界书编写大纲）';
+    return;
+  }
+
+  let corpora = [];
+  let binding = null;
+  try {
+    if (typeof loreApi.listCorpora === 'function') {
+      const list = await loreApi.listCorpora();
+      if (Array.isArray(list)) corpora = list;
+    }
+  } catch (e) {
+    console.warn(LOG_PREFIX + '读取 LoreCodex 书库列表失败:', e);
+  }
+  try {
+    if (typeof loreApi.getBindingState === 'function') {
+      binding = loreApi.getBindingState();
+    }
+  } catch { /* ignore */ }
+
+  const activeId = String(binding?.activeCorpusId || '');
+  if (corpusSel) {
+    corpusSel.innerHTML = '';
+    addOption(corpusSel, '', '未启用原著书库');
+    for (const item of corpora) {
+      if (!item || !item.id) continue;
+      const countText = (item.arcCount || item.sceneCount)
+        ? `（${item.arcCount || 0}幕/${item.sceneCount || 0}场）`
+        : '';
+      addOption(corpusSel, String(item.id), `《${item.name || item.id}》${countText}`);
+    }
+    if (activeId && !corpora.some((c) => String(c.id) === activeId)) {
+      addOption(corpusSel, activeId, `《${binding?.activeCorpusName || activeId}》`);
+    }
+    corpusSel.value = activeId;
+    corpusSel.disabled = false;
+  }
+
+  if (maxOrderInput) {
+    const rawMax = binding?.maxOrder ?? binding?.effectiveMaxOrder;
+    if (globalThis.document?.activeElement !== maxOrderInput) {
+      maxOrderInput.value = (rawMax !== null && rawMax !== undefined && rawMax !== '' && Number(rawMax) > 0)
+        ? String(rawMax)
+        : '';
+    }
+    maxOrderInput.disabled = !activeId;
+  }
+
+  if (statusEl) {
+    if (!activeId) {
+      statusEl.textContent = corpora.length
+        ? `已连接 LoreCodex（共 ${corpora.length} 本书库，请从上方选择绑定）`
+        : '已连接 LoreCodex（当前尚未导入原著书库）';
+    } else {
+      const matched = corpora.find((c) => String(c.id) === activeId);
+      const bookName = matched?.name || binding?.activeCorpusName || activeId;
+      const arcText = matched?.arcCount ? `共 ${matched.arcCount} 幕` : '已就绪';
+      const maxVal = binding?.effectiveMaxOrder ?? binding?.maxOrder;
+      const ceilText = (maxVal !== null && maxVal !== undefined && Number(maxVal) > 0)
+        ? `当前故事进度：第 ${maxVal} 序（全书原文开放查阅）`
+        : '当前故事进度：自动（全书原文开放查阅）';
+      statusEl.textContent = `已连接 LoreCodex：《${bookName}》（${arcText} · ${ceilText}）`;
+    }
+  }
+}
+
+function refreshAutoControls(root = globalThis.document) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const cfg = getOutlinePluginSettings();
+  const st = getAutoTakeoverStatus();
+  const autoBtn = root.querySelector('#so-outline-auto-toggle');
+  if (autoBtn) {
+    autoBtn.textContent = cfg.autoTakeover ? '自动更新大纲：已开启' : '自动更新大纲：已关闭';
+    autoBtn.classList.toggle('is-on', cfg.autoTakeover);
+    autoBtn.setAttribute('aria-pressed', String(cfg.autoTakeover));
+  }
+  const auditBtn = root.querySelector('#so-outline-audit-toggle');
+  if (auditBtn) {
+    auditBtn.textContent = cfg.independentAudit ? '生成后独立复核：已开启' : '生成后独立复核：已关闭';
+    auditBtn.classList.toggle('is-on', cfg.independentAudit);
+    auditBtn.setAttribute('aria-pressed', String(cfg.independentAudit));
+  }
+  const runBtn = root.querySelector('#so-outline-run-now');
+  if (runBtn) runBtn.disabled = st.running;
+  const warmupInput = root.querySelector('#so-outline-warmup-turns');
+  if (warmupInput && document.activeElement !== warmupInput) warmupInput.value = String(cfg.warmupTurns);
+  const intervalInput = root.querySelector('#so-outline-interval-turns');
+  if (intervalInput && document.activeElement !== intervalInput) intervalInput.value = String(cfg.intervalTurns);
+  const lookaheadInput = root.querySelector('#so-outline-lookahead-steps');
+  if (lookaheadInput && document.activeElement !== lookaheadInput) lookaheadInput.value = String(cfg.lookaheadSteps);
+  const statusEl = root.querySelector('#so-outline-auto-status');
+  if (statusEl) {
+    statusEl.textContent = st.status || (cfg.autoTakeover ? '自动更新已开启（等待达到设定轮数）' : '自动更新已关闭');
+  }
+}
+
 function refreshBar(root = document) {
   populateTemplateSelector(root.querySelector('#so-outline-template-select'));
   const status = getTemplateStorageStatus();
@@ -254,17 +481,61 @@ function refreshBar(root = document) {
   if (manage) manage.disabled = !status.ready || status.busy;
   const form = root.querySelector('#so-outline-template-form');
   if (form) refreshForm(form);
+  refreshOutlineBarConnections(boundApi, root);
+  void refreshOutlineBarLore(root);
+  refreshAutoControls(root);
 }
 
 export function refreshOutlineBarTemplates() { refreshBar(); }
 
 export function buildOutlineBar(barEl, api) {
+  boundApi = api || boundApi;
   if (!templatesChangedBound) {
     templatesChangedBound = true;
     document.addEventListener('so-outline-templates-changed', () => refreshBar());
   }
+  if (!chatChangedBound) {
+    chatChangedBound = true;
+    document.addEventListener('so-outline-chat-changed', () => { void refreshOutlineBarLore(); });
+  }
+  settingsUnsub?.();
+  settingsUnsub = subscribeOutlineSettings(() => refreshAutoControls());
+  statusUnsub?.();
+  statusUnsub = subscribeAutoTakeoverStatus(() => refreshAutoControls());
+
   barEl.innerHTML =
     '<div class="so-outline-template-selector">' +
+    '<div class="so-outline-model-box">' +
+    '<div class="so-outline-model-head"><span>模型与连接（大纲专用）</span>' +
+    '<button type="button" class="so-outline-mini-btn" id="so-outline-open-conn" title="打开故事神谕连接设置以配置或拉取模型"><i class="fa-solid fa-gear"></i> 配置/拉取模型</button></div>' +
+    '<div class="so-outline-model-grid">' +
+    '<label class="so-field"><span>大纲编写模型</span><select id="so-outline-conn-select"></select></label>' +
+    '<label class="so-field"><span>独立复核模型</span><select id="so-outline-audit-conn-select"></select></label>' +
+    '</div>' +
+    '<div class="so-outline-model-hint">大纲编写与独立复核使用此处所选的故事神谕模型；找原著剧情、人物设定与后续伏笔时会自动调用 LoreCodex 检索模型全书查找。</div>' +
+    '</div>' +
+    '<div class="so-outline-lore-box">' +
+    '<div class="so-outline-model-head"><span>原著书库（LoreCodex 联动）</span>' +
+    '<button type="button" class="so-outline-mini-btn" id="so-outline-lore-refresh" title="刷新 LoreCodex 原著书库列表"><i class="fa-solid fa-rotate"></i> 刷新书库</button></div>' +
+    '<div class="so-outline-lore-grid">' +
+    '<label class="so-field"><span>绑定原著书库</span><select id="so-outline-lore-corpus"></select></label>' +
+    '<label class="so-field" title="标明当前故事推进到了原著哪一章（仅用于区分「已发生」与「后续原著」，全书原文对大纲模型完全开放以核对伏笔，留空表示自动）"><span>当前故事所处章节序</span><input type="number" id="so-outline-lore-maxorder" min="0" step="1" placeholder="自动"></label>' +
+    '</div>' +
+    '<div id="so-outline-lore-status" class="so-outline-storage-status" role="status"></div>' +
+    '</div>' +
+    '<div class="so-outline-auto-box">' +
+    '<div class="so-outline-row so-outline-auto-btns">' +
+    '<button type="button" class="so-outline-mini-btn so-outline-toggle-btn" id="so-outline-auto-toggle" aria-pressed="false">自动更新大纲：已关闭</button>' +
+    '<button type="button" class="so-outline-mini-btn so-outline-toggle-btn" id="so-outline-audit-toggle" aria-pressed="true">生成后独立复核：已开启</button>' +
+    '<button type="button" class="so-outline-mini-btn so-outline-run-btn" id="so-outline-run-now"><i class="fa-solid fa-bolt"></i> 立即生成大纲</button>' +
+    '</div>' +
+    '<div class="so-outline-num-grid">' +
+    '<label class="so-field" title="尚无首章大纲时至少完成几轮对话后才自动生成，填 0 表示仅手动建首章后再自动续写"><span>开局延后轮数</span><input type="number" id="so-outline-warmup-turns" min="0" max="20" step="1"></label>' +
+    '<label class="so-field" title="已有大纲后每推进几轮真实对话自动更新下一章大纲"><span>每章间隔轮数</span><input type="number" id="so-outline-interval-turns" min="1" max="30" step="1"></label>' +
+    '<label class="so-field" title="从 LoreCodex 额外参考几步后续章节目录用于铺垫与避免冲突"><span>后续参考范围</span><input type="number" id="so-outline-lookahead-steps" min="0" max="8" step="1"></label>' +
+    '</div>' +
+    '<div id="so-outline-auto-status" class="so-outline-storage-status" role="status"></div>' +
+    '</div>' +
     '<label class="so-field"><span>大纲模板预设</span><select id="so-outline-template-select"></select></label>' +
     '<div id="so-outline-storage-status" class="so-outline-storage-status" role="status"></div>' +
     '<div class="so-outline-row so-outline-template-row">' +
@@ -277,6 +548,78 @@ export function buildOutlineBar(barEl, api) {
     '<div class="so-outline-context-option"><label class="so-checkbox-field"><input type="checkbox" id="so-outline-use-preset"><span>套用普通聊天保存的预设</span></label></div></div>' +
     '<button type="button" class="so-outline-mini-btn" id="so-outline-fix-tags" title="为AI回复补充或修正标签"><i class="fa-solid fa-tags"></i> 标签补充(仅限最新一楼)</button>' +
     '</div></div>';
+
+  barEl.querySelector('#so-outline-conn-select').addEventListener('change', (e) => {
+    setModeConnValue(api, 'outline', e.target.value);
+    refreshOutlineBarConnections(api, barEl);
+  });
+  barEl.querySelector('#so-outline-audit-conn-select').addEventListener('change', (e) => {
+    setModeConnValue(api, 'outlineAudit', e.target.value);
+    refreshOutlineBarConnections(api, barEl);
+  });
+  barEl.querySelector('#so-outline-open-conn').addEventListener('click', () => {
+    if (typeof api?.connections?.openConnectionSettings === 'function') {
+      api.connections.openConnectionSettings('outline');
+      return;
+    }
+    const settingsBtn = document.getElementById('so-settings-btn');
+    if (settingsBtn) settingsBtn.click();
+    else showToast('请在故事神谕右上角齿轮中配置连接与模型', 'info');
+  });
+
+  barEl.querySelector('#so-outline-lore-refresh').addEventListener('click', () => {
+    void refreshOutlineBarLore(barEl);
+  });
+  barEl.querySelector('#so-outline-lore-corpus').addEventListener('change', async (e) => {
+    const loreApi = getLoreCodexAPI();
+    if (loreApi && typeof loreApi.setBindingState === 'function') {
+      await loreApi.setBindingState({
+        corpusId: e.target.value || '',
+        bindToCurrentChar: Boolean(e.target.value),
+      });
+    }
+    await refreshOutlineBarLore(barEl);
+  });
+  barEl.querySelector('#so-outline-lore-maxorder').addEventListener('change', async (e) => {
+    const loreApi = getLoreCodexAPI();
+    const raw = String(e.target.value || '').trim();
+    const parsed = raw === '' ? null : Math.max(0, Math.floor(Number(raw) || 0));
+    if (loreApi && typeof loreApi.setBindingState === 'function') {
+      await loreApi.setBindingState({ maxOrder: parsed });
+    }
+    await refreshOutlineBarLore(barEl);
+  });
+
+  // 切换开关只保存设置与刷新按钮状态，绝不立即自动触发模型请求！
+  barEl.querySelector('#so-outline-auto-toggle').addEventListener('click', () => {
+    const cur = getOutlinePluginSettings();
+    updateOutlinePluginSettings({ autoTakeover: !cur.autoTakeover });
+  });
+  barEl.querySelector('#so-outline-audit-toggle').addEventListener('click', () => {
+    const cur = getOutlinePluginSettings();
+    updateOutlinePluginSettings({ independentAudit: !cur.independentAudit });
+  });
+  barEl.querySelector('#so-outline-run-now').addEventListener('click', () => {
+    void runAutoOutlineNow({ reason: 'manual' });
+  });
+  for (const [id, key] of [
+    ['so-outline-warmup-turns', 'warmupTurns'],
+    ['so-outline-interval-turns', 'intervalTurns'],
+    ['so-outline-lookahead-steps', 'lookaheadSteps'],
+  ]) {
+    barEl.querySelector('#' + id).addEventListener('change', async (e) => {
+      const val = Number(e.target.value);
+      updateOutlinePluginSettings({ [key]: val });
+      if (key === 'lookaheadSteps') {
+        const loreApi = getLoreCodexAPI();
+        if (loreApi && typeof loreApi.setBindingState === 'function') {
+          await loreApi.setBindingState({ lookaheadSteps: val });
+          await refreshOutlineBarLore(barEl);
+        }
+      }
+    });
+  }
+
   const form = barEl.querySelector('#so-outline-template-form');
   barEl.querySelector('#so-outline-template-manage').addEventListener('click', async () => {
     if (form.style.display === 'flex') {

@@ -1,15 +1,14 @@
 // 模块：大纲模板存储
 // 作用：模板 CRUD 按明确操作串行提交；生成选择独立于 DOM，保留旧存储 key。
 import { DEFAULT_TEMPLATE, LOG_PREFIX, SELECTED_TEMPLATE_KEY } from './constants.js';
+import { ensureBuiltinTemplates } from './builtin-templates.js';
 import { commitTemplateOperations, getCachedTemplates, getTemplateStorageStatus, persistTemplates } from './storage.js';
 
 let selectedId = null;
 
 export function getTemplates() {
   const templates = getCachedTemplates() || [];
-  const missingDefault = getTemplateStorageStatus().loadErrors.some((item) => item.id === 'default');
-  if (!templates.some((item) => item.id === 'default') && !missingDefault) templates.unshift({ ...DEFAULT_TEMPLATE });
-  return templates;
+  return ensureBuiltinTemplates(templates, getTemplateStorageStatus().loadErrors);
 }
 
 // 旧全表入口只合并新增/修改，缺项不能代替显式删除。

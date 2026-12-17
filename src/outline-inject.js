@@ -2,6 +2,7 @@
 // 作用：把带模板标签的大纲原文写入 TavernHelper 世界书「<角色>-剧情指导」。
 // 只使用同一个 Helper 的公开接口，不依赖 Story Oracle 主体私有函数。
 import {
+  detectOutlineTagName,
   extractTagContentFromEnd,
   extractTagNameFromTemplate,
   getCurrentTemplate,
@@ -266,10 +267,19 @@ async function recoverEnabled(operation, oldEntries, created, cause) {
     : "禁用旧条目失败，已尝试补偿，但状态未确认；请检查世界书中的新旧条目后重试", cause);
 }
 
+function entryTagTier(entry, fallbackTag = "plot_outline") {
+  const detected = detectOutlineTagName(entry?.content || "");
+  return (detected || fallbackTag || "plot_outline").toLowerCase();
+}
+
 async function createPlotEntry(operation, previous, created) {
   const { api, bookName } = operation;
   const expected = plotSnapshot(previous);
-  const enabled = getPlotEntries(previous).filter((entry) => entry.enabled === true);
+  const createdTier = entryTagTier(created, operation.tagName || "plot_outline");
+  // 同层级轮换：新建 <plot_outline> 只停用同为 <plot_outline> 的旧条目，保留已启用的 <volume_outline> 与 <arc_outline>。
+  const enabled = getPlotEntries(previous).filter((entry) =>
+    entry.enabled === true && entryTagTier(entry) === createdTier
+  );
   if (typeof api.updateLorebookEntriesWith === "function") {
     beforeWrite(operation);
     const result = await api.updateLorebookEntriesWith(bookName, (entries) => {
@@ -383,7 +393,7 @@ export async function injectOutlineToWorldInfo(content, anchorMsg) {
     lockedBook = bookName;
     const api = getPlotAPI();
     if (!api) throw new Error("辅助 API 不可用：同一 Helper 必须具备完整的世界书读写能力");
-    operation = { api, bookName, target, content: extractedContent, writeAttempted: false };
+    operation = { api, bookName, target, tagName, content: extractedContent, writeAttempted: false };
 
     let entries;
     try {
@@ -436,6 +446,90 @@ export async function injectOutlineToWorldInfo(content, anchorMsg) {
   } catch (error) {
     const uncertain = operation?.writeAttempted ? "；辅助 API 可能已写入，状态未确认，请检查世界书后重试" : "";
     return reportFailure("注入剧情大纲失败：" + (error.message || error) + uncertain, error);
+  } finally {
+    if (lockedBook !== null) pendingBooks.delete(lockedBook);
+  }
+}
+
+/**
+ * 只读读取当前角色「<角色>-剧情指导」世界书中全部已启用的剧情指导条目（支持多层级并存）。
+ */
+export async function readActivePlotGuides(ctxOverride = null) {
+  const ctx = ctxOverride || getPublicContext();
+  const name = typeof ctx?.name2 === "string" ? ctx.name2.trim() : "";
+  if (!name) return [];
+  const bookName = name + "-剧情指导";
+  let entries = null;
+  const api = getPlotAPI();
+  if (api && typeof api.getLorebookEntries === "function") {
+    try { entries = await api.getLorebookEntries(bookName); } catch { entries = null; }
+  }
+  if (!Array.isArray(entries) && ctx && typeof ctx.loadWorldInfo === "function") {
+    try {
+      const wi = await ctx.loadWorldInfo(bookName);
+      entries = Array.isArray(wi) ? wi : Object.values(wi?.entries || {});
+    } catch { entries = null; }
+  }
+  if (!Array.isArray(entries)) return [];
+  return getPlotEntries(entries)
+    .filter((entry) => entry && entry.enabled !== false && entry.disable !== true && typeof entry.content === "string" && entry.content.trim())
+    .map((entry) => ({
+      uid: entry.uid,
+      bookName,
+      comment: entry.comment,
+      tagName: detectOutlineTagName(entry.content) || "plot_outline",
+      content: entry.content,
+    }));
+}
+
+/**
+ * 供「自动更新大纲 / 立即生成大纲」调用的静默写入接口：
+ * 同层级自动轮换（不弹窗、不覆盖不同层级大纲），并确保世界书关联到当前角色。
+ */
+export async function autoInjectOutlineToWorldInfo(content, { tagName: preferredTag = null } = {}) {
+  let operation = null;
+  let lockedBook = null;
+  try {
+    if (typeof content !== "string" || !content.trim()) return { ok: false, error: "内容为空" };
+    const template = getCurrentTemplate();
+    const tagName = preferredTag
+      || (template && extractTagNameFromTemplate(template.content))
+      || detectOutlineTagName(content)
+      || "plot_outline";
+    const extractedContent = extractTagContentFromEnd(content, tagName);
+    if (!extractedContent) return { ok: false, error: "未找到 <" + tagName + "> 标签内容" };
+
+    const target = captureTarget();
+    const bookName = target.name + "-剧情指导";
+    if (pendingBooks.has(bookName)) return { ok: false, error: "此世界书已有待处理写入" };
+    pendingBooks.add(bookName);
+    lockedBook = bookName;
+    const api = getPlotAPI();
+    if (!api) return { ok: false, error: "世界书读写接口不可用" };
+    operation = { api, bookName, target, tagName, content: extractedContent, writeAttempted: false };
+
+    let entries;
+    try {
+      entries = await readEntries(operation);
+    } catch (error) {
+      if (!error?.message?.includes("未能找到世界书")) throw error;
+      if (typeof api.createLorebook !== "function") throw new Error("当前环境不支持创建世界书");
+      beforeWrite(operation);
+      const created = await api.createLorebook(bookName);
+      if (created !== true) throw new Error("创建世界书失败");
+      entries = await readEntries(operation);
+    }
+    assertTarget(target);
+    assertUniquePlotUids(entries);
+    const plots = getPlotEntries(entries);
+    const nextNumber = plots.reduce((max, entry) => Math.max(max, entryNumber(entry)), 0) + 1;
+    const comment = plots.length ? "剧情指导" + nextNumber : "剧情指导";
+    const createdOk = await createPlotEntry(operation, entries, makePlotEntry(extractedContent, comment));
+    if (!createdOk) return { ok: false, error: "写入世界书条目失败" };
+    await linkWorldbookToCurrentCharacter(operation);
+    return { ok: true, bookName, comment, tagName, content: extractedContent };
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
   } finally {
     if (lockedBook !== null) pendingBooks.delete(lockedBook);
   }

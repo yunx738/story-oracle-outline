@@ -2,7 +2,7 @@
 // 作用：通过 api.addMessageAction 给每条神谕 AI 回复注册「注入剧情大纲」和「编辑」按钮，
 // 并通过 api.updateReply 持久化编辑/标签补充结果。
 import { showToast } from './toast.js';
-import { supplementTags } from './tags.js';
+import { sanitizePreBlock, supplementTags } from './tags.js';
 import { injectOutlineToWorldInfo } from './outline-inject.js';
 import { LOG_PREFIX } from './constants.js';
 
@@ -29,14 +29,22 @@ function trackStoppedReplies(api) {
   if (!events || typeof events.on !== 'function') return;
   try {
     events.on('reply-done', (payload) => {
-      if (!payload || payload.stopped !== true) return;
+      if (!payload) return;
       const id = String(payload.id);
       const message = Array.from(document.querySelectorAll('#so-window .so-msg.so-assistant'))
         .find((node) => node?.dataset?.cid === id);
       if (!message) return;
       const content = message.querySelector('.so-content');
       const text = content ? (content.dataset.soRaw ?? content.textContent ?? '') : '';
-      stoppedMarks.set(message, { text, chat: currentChatId(api), generation: stopGeneration });
+      if (payload.stopped === true) {
+        stoppedMarks.set(message, { text, chat: currentChatId(api), generation: stopGeneration });
+      }
+      if (payload.mode === 'outline' && text.includes('<pre')) {
+        const cleaned = sanitizePreBlock(text);
+        if (cleaned !== text) {
+          try { api.updateReply(message, cleaned, { persist: true, render: 'markdown' }); } catch { /* ignore */ }
+        }
+      }
     });
     events.on('chat-change', () => { stopGeneration += 1; });
   } catch (e) {
@@ -162,9 +170,10 @@ export function registerMessageActions(api) {
     id: 'outline-inject',
     icon: 'fa-solid fa-file-import',
     title: '注入剧情大纲',
-    onClick(msgEl, rawText) {
+    async onClick(msgEl, rawText) {
       if (!confirmIncomplete(api, msgEl, rawText, '注入剧情大纲')) return;
-      injectOutlineToWorldInfo(rawText, msgEl);
+      const ok = await injectOutlineToWorldInfo(rawText, msgEl);
+      if (ok) void globalThis.StoryOracleOutlineAPI?.refreshActivePlotGuides?.();
     },
   });
 
