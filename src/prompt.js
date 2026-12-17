@@ -9,7 +9,7 @@ import { getOutlineModeState } from './mode-compat.js';
 import { getOutlinePresetState, outlinePresetStatusText } from './preset-status.js';
 import { getOutlinePluginSettings } from './settings.js';
 import { extractTagNameFromTemplate } from './tags.js';
-import { buildIndependentReviewMessages, buildLoreOrchestrationSection, gatherLoreContextWithActiveTools, patchDirectiveForPreAndTag, readFateDirectorActiveArc } from './orchestrator.js';
+import { buildIndependentReviewMessages, buildLoreOrchestrationSection, LORE_REACT_INSTRUCTION, patchDirectiveForPreAndTag, readFateDirectorActiveArc, readLoreMetadataContext, runPlannerWithLoreTools } from './orchestrator.js';
 import { showToast } from './toast.js';
 
 // 内置破限的正文是本体模块内部的冻结常量（BUILTIN_JB_CORE / BUILTIN_JB_TAIL），不在酒馆
@@ -239,18 +239,11 @@ export async function buildOutlineRequestBundle(userText, ctx, api, { signal = n
     console.warn(LOG_PREFIX + '构建故事对话记录失败:', e);
   }
 
-  // 主动由大纲模型向 LoreCodex 司书检索模型发起全书原著检索
-  const { loreCtx, activeLookupText, corpusName, toolCallsExecuted, trace } = await gatherLoreContextWithActiveTools({
-    api,
-    userText: input,
-    transcript,
-    ctx,
-    lookaheadSteps: pluginSettings.lookaheadSteps,
-    signal,
-    onStatus,
-  });
+  // 0 次模型请求：读取原著卷幕目录、文风与当前进度；是否查书由大纲模型自己决定（见 runPlannerWithLoreTools）
+  const loreMeta = await readLoreMetadataContext({ ctx, lookaheadSteps: pluginSettings.lookaheadSteps });
+  const { loreCtx, corpusName } = loreMeta;
   const fateArc = readFateDirectorActiveArc(ctx);
-  const loreSection = buildLoreOrchestrationSection(loreCtx, { templateId, fateArc, activeLookupText });
+  const loreSection = buildLoreOrchestrationSection(loreCtx, { templateId, fateArc });
   if (loreSection) parts.push(loreSection);
 
   let cardSection = '';
@@ -345,8 +338,8 @@ export async function buildOutlineRequestBundle(userText, ctx, api, { signal = n
     templateContent: template?.content || '',
     loreSection,
     corpusName,
-    toolCallsExecuted,
-    trace,
+    loreMeta,
+    transcriptTail: String(transcript || '').trim().slice(-1800),
     cardSection,
     worldInfo,
     mvuStat,
@@ -363,69 +356,157 @@ function setLiveStatusText(text) {
   } catch { /* ignore */ }
 }
 
+// 在最后一条消息（本轮用户请求）之前插入一条系统说明，不改动其余消息顺序。
+function withSystemNote(messages, text) {
+  const list = [...messages];
+  const note = { role: 'system', content: text };
+  if (!list.length) return [note];
+  list.splice(list.length - 1, 0, note);
+  return list;
+}
+
+const EVIDENCE_HEADER = '=== LoreCodex 司书检索模型查到的原著原文、人物设定与伏笔资料 ===';
+
+const AUDIT_LORE_NOTE = `## 复核时如需再核对原著
+若发现初稿中某位人物的言行或某处伏笔可能与原著冲突，而上方资料尚未覆盖，可以只输出一次：
+<lore_call>{"queries": ["需要核对的具体问题"]}</lore_call>
+拿到检索结果后再输出 <pre> 复核说明与最终大纲；资料已足够就不要调用。`;
+
+function plannerBaseMessages(bundle) {
+  return bundle.system
+    ? [{ role: 'system', content: bundle.system }, ...bundle.messages]
+    : bundle.messages;
+}
+
+/**
+ * 第 1 步：大纲编写模型起草。书库可用时，在同一段对话里由模型自己决定是否查书（ReAct），
+ * 查书结果回填后继续写；全程流式回显、可中止。
+ */
+export async function runOutlineDraft(bundle, api, { signal = null, onStatus = null, onPreview = null, stepLabel = '第 1/2 步 · 正在起草大纲初稿…' } = {}) {
+  const base = plannerBaseMessages(bundle);
+  const meta = bundle.loreMeta;
+  if (meta?.toolsEnabled) {
+    const res = await runPlannerWithLoreTools({
+      api,
+      loreApi: meta.loreApi,
+      messages: withSystemNote(base, LORE_REACT_INSTRUCTION),
+      modeId: 'outline',
+      corpusId: meta.corpusId,
+      corpusName: meta.corpusName,
+      currentOrder: meta.currentOrder,
+      signal,
+      onStatus,
+      onPreview,
+      stepLabel,
+      transcriptTail: bundle.transcriptTail,
+    });
+    return { text: res.text, trace: res.trace, evidenceText: res.evidenceText };
+  }
+  const text = await api.run(base, {
+    modeId: 'outline',
+    stream: true,
+    signal,
+    onDelta: (partial) => { try { onPreview?.(`【${stepLabel}】${String(partial || '')}`); } catch { /* ignore */ } },
+  });
+  return { text: String(text || ''), trace: null, evidenceText: '' };
+}
+
+export function buildAuditLoreSection(bundle, evidenceText) {
+  return evidenceText
+    ? [bundle.loreSection, `${EVIDENCE_HEADER}\n${evidenceText}`].filter(Boolean).join('\n\n')
+    : bundle.loreSection;
+}
+
+/**
+ * 第 2 步（后台自动更新用）：独立复核模型审稿；允许最多 1 次补查原著。
+ */
+export async function runOutlineAudit(bundle, api, draft, { signal = null, onStatus = null, onPreview = null, userRequest = '', stepLabel = '第 2/2 步 · 正在独立复核修订…' } = {}) {
+  const messages = buildIndependentReviewMessages({
+    draftOutline: draft.text,
+    tagName: bundle.tagName,
+    templateContent: bundle.templateContent,
+    loreSection: buildAuditLoreSection(bundle, draft.evidenceText),
+    cardSection: bundle.cardSection,
+    worldInfo: bundle.worldInfo,
+    mvuStat: bundle.mvuStat,
+    transcript: bundle.transcript,
+    userRequest: userRequest || bundle.input,
+  });
+  const meta = bundle.loreMeta;
+  if (meta?.toolsEnabled) {
+    const res = await runPlannerWithLoreTools({
+      api,
+      loreApi: meta.loreApi,
+      messages: withSystemNote(messages, AUDIT_LORE_NOTE),
+      modeId: 'outlineAudit',
+      corpusId: meta.corpusId,
+      corpusName: meta.corpusName,
+      currentOrder: meta.currentOrder,
+      signal,
+      onStatus,
+      onPreview,
+      stepLabel,
+      maxHops: 1,
+      transcriptTail: bundle.transcriptTail,
+    });
+    return { text: res.text, trace: res.trace };
+  }
+  const text = await api.run(messages, {
+    modeId: 'outlineAudit',
+    stream: true,
+    signal,
+    onDelta: (partial) => { try { onPreview?.(`【${stepLabel}】${String(partial || '')}`); } catch { /* ignore */ } },
+  });
+  return { text: String(text || ''), trace: null };
+}
+
 export async function buildOutlineSend(userText, ctx, api, sendHooks = {}) {
   const signal = sendHooks?.signal || null;
+  const abortIfNeeded = () => {
+    if (signal?.aborted) throw new DOMException('已取消生成', 'AbortError');
+  };
   const emitStatus = (text) => {
     setLiveStatusText(text);
     try { sendHooks?.onStatus?.(text); } catch { /* ignore */ }
   };
+  const preview = (text) => { try { sendHooks?.onStreamPreview?.(text); } catch { /* ignore */ } };
 
-  if (signal?.aborted) {
-    throw new DOMException('已取消生成', 'AbortError');
-  }
+  abortIfNeeded();
+  const bundle = await buildOutlineRequestBundle(userText, ctx, api, { forBackground: false, signal, onStatus: emitStatus });
+  abortIfNeeded();
+  const meta = bundle.loreMeta;
 
-  const bundle = await buildOutlineRequestBundle(userText, ctx, api, {
-    forBackground: false,
-    signal,
-    onStatus: emitStatus,
-  });
-
-  if (signal?.aborted) {
-    throw new DOMException('已取消生成', 'AbortError');
-  }
-
-  const traceNote = bundle.trace
-    ? `（已调用 LoreCodex 检索${bundle.trace.corpusName ? `《${bundle.trace.corpusName}》` : '原著'}，命中 ${bundle.trace.sceneCount} 段原文）`
-    : '';
   if (bundle.pluginSettings.independentAudit && typeof api?.run === 'function') {
-    emitStatus(`第 1/2 步：正在用大纲编写模型起草初稿…${traceNote}`);
-    // 第1次调用：用「大纲编写模型」(modeId: 'outline') 流式起草初稿，实时预览在气泡内且支持随时中止
-    const plannerMessages = bundle.system
-      ? [{ role: 'system', content: bundle.system }, ...bundle.messages]
-      : bundle.messages;
-    const draftOutline = await api.run(plannerMessages, {
-      modeId: 'outline',
-      stream: true,
-      signal,
-      onDelta: (partial) => {
-        const preview = String(partial || '');
-        try {
-          sendHooks?.onStreamPreview?.(`【第 1/2 步 · 正在起草大纲初稿…】${traceNote}\n\n${preview}`);
-        } catch { /* ignore */ }
-      },
-    });
-    if (signal?.aborted) {
-      throw new DOMException('已取消生成', 'AbortError');
-    }
-    emitStatus(`第 2/2 步：独立复核模型正在流式审稿定稿…${traceNote}`);
-    // 第2次调用：交由故事神谕原生流式输出，用「独立复核模型」(connMode: 'outlineAudit') 审稿定稿
+    emitStatus('第 1/2 步：正在用大纲编写模型起草初稿…');
+    const draft = await runOutlineDraft(bundle, api, { signal, onStatus: emitStatus, onPreview: preview });
+    abortIfNeeded();
+    emitStatus('第 2/2 步：独立复核模型正在流式审稿定稿…');
+    // 第2次调用交给故事神谕原生流式输出（独立复核模型）；初稿阶段查到的原著资料一并带给复核模型
     const auditorMessages = buildIndependentReviewMessages({
-      draftOutline,
+      draftOutline: draft.text,
       tagName: bundle.tagName,
       templateContent: bundle.templateContent,
-      loreSection: bundle.loreSection,
+      loreSection: buildAuditLoreSection(bundle, draft.evidenceText),
       cardSection: bundle.cardSection,
       worldInfo: bundle.worldInfo,
       mvuStat: bundle.mvuStat,
       transcript: bundle.transcript,
       userRequest: bundle.input,
     });
-    return { system: '', messages: auditorMessages, connMode: 'outlineAudit' };
+    return { system: '', messages: meta?.toolsEnabled ? withSystemNote(auditorMessages, AUDIT_LORE_NOTE) : auditorMessages, connMode: 'outlineAudit' };
   }
-  emitStatus(`大纲编写模型正在流式输出…${traceNote}`);
+
+  // 未开独立复核：最终输出由故事神谕原生流式生成；书库可用时把查书说明交给它，
+  // 故事神谕会在同一段对话里原生处理模型发出的 lore_call（无需额外预调用，也不会重复生成）。
+  emitStatus('大纲编写模型正在流式输出…');
+  if (meta?.toolsEnabled) {
+    if (bundle.system) {
+      return { system: `${bundle.system}\n\n${LORE_REACT_INSTRUCTION}`, messages: bundle.messages, connMode: 'outline' };
+    }
+    return { system: '', messages: withSystemNote(bundle.messages, LORE_REACT_INSTRUCTION), connMode: 'outline' };
+  }
   return { system: bundle.system, messages: bundle.messages, connMode: 'outline' };
 }
-
 // 大纲正文在 chatHistory 槽位落位（同本体 placeAdv/placeLore 骨架）：槽前块 → 大纲正文 →
 // 本轮对话 → 槽后块；快照无槽位则全部预设块在前、大纲正文与对话缀后。
 function assembleCuratedOutline(items, directive, convo, ctx, input) {

@@ -6,8 +6,8 @@
 // 4. 暴露 globalThis.StoryOracleOutlineAPI 供 LoreCodex 与 SillyTavern-Auto-Rewrite 只读读取当前激活大纲。
 import { LOG_PREFIX } from './constants.js';
 import { getOutlinePluginSettings } from './settings.js';
-import { buildOutlineRequestBundle } from './prompt.js';
-import { buildIndependentReviewMessages, buildLoreTraceDetailsHtml, normalizeReviewedOutput } from './orchestrator.js';
+import { buildOutlineRequestBundle, runOutlineAudit, runOutlineDraft } from './prompt.js';
+import { buildLoreTraceDetailsHtml, normalizeReviewedOutput } from './orchestrator.js';
 import { autoInjectOutlineToWorldInfo, readActivePlotGuides } from './outline-inject.js';
 import { extractTagNameFromTemplate, getCurrentTemplate } from './tags.js';
 import { showToast } from './toast.js';
@@ -178,52 +178,43 @@ export async function runAutoOutlineNow({ reason = 'manual', userPrompt = '' } =
       return { ok: false, reason: 'chat-changed' };
     }
 
-    notifyStatus(cfg.independentAudit ? '第 1/2 步：正在用大纲编写模型起草…' : '正在用大纲编写模型生成大纲…');
-    const plannerMessages = bundle.system
-      ? [{ role: 'system', content: bundle.system }, ...bundle.messages]
-      : bundle.messages;
-
     let lastProgressAt = 0;
-    const reportStreamCount = (stepLabel, partial) => {
+    const onPreview = (text) => {
       const now = Date.now();
       if (now - lastProgressAt < 250) return;
       lastProgressAt = now;
-      const len = String(partial || '').length;
-      if (len > 0) notifyStatus(`${stepLabel}（已输出 ${len} 字）…`);
+      const s = String(text || '');
+      if (s.includes('📚') || s.includes('🎬')) notifyStatus(s.split('\n')[0].slice(0, 140));
+      else notifyStatus(`${s.slice(0, 18).replace(/\s+/g, ' ')}…（已输出 ${s.length} 字）`);
     };
 
-    const draftText = await api.run(plannerMessages, {
-      modeId: 'outline',
-      stream: true,
+    const draft = await runOutlineDraft(bundle, api, {
       signal: controller?.signal,
-      onDelta: (partial) => reportStreamCount(cfg.independentAudit ? '第 1/2 步：正在起草大纲初稿' : '正在生成大纲', partial),
+      onStatus: (m) => notifyStatus(m),
+      onPreview,
+      stepLabel: cfg.independentAudit ? '第 1/2 步 · 正在起草大纲初稿' : '正在生成大纲',
     });
     if (currentChatId(getCtx()) !== chatIdAtStart) {
       notifyStatus('聊天已切换，已取消本次大纲更新');
       return { ok: false, reason: 'chat-changed' };
     }
 
-    let finalRaw = draftText;
+    let finalRaw = draft.text;
+    let trace = draft.trace;
     if (cfg.independentAudit) {
       notifyStatus('第 2/2 步：正在用独立复核模型审稿修订…');
-      const reviewMessages = buildIndependentReviewMessages({
-        draftOutline: draftText,
-        tagName: bundle.tagName || tagName,
-        templateContent: bundle.templateContent || '',
-        loreSection: bundle.loreSection || '',
-        cardSection: bundle.cardSection || '',
-        worldInfo: bundle.worldInfo || '',
-        mvuStat: bundle.mvuStat || '',
-        transcript: bundle.transcript || '',
+      const audit = await runOutlineAudit(bundle, api, draft, {
+        signal: controller?.signal,
+        onStatus: (m) => notifyStatus(m),
+        onPreview,
         userRequest: promptText,
       });
-      lastProgressAt = 0;
-      finalRaw = await api.run(reviewMessages, {
-        modeId: 'outlineAudit',
-        stream: true,
-        signal: controller?.signal,
-        onDelta: (partial) => reportStreamCount('第 2/2 步：正在独立复核修订', partial),
-      });
+      finalRaw = audit.text;
+      if (audit.trace?.hops) {
+        trace = trace
+          ? { ...trace, queries: [...trace.queries, ...audit.trace.queries], sceneCount: trace.sceneCount + audit.trace.sceneCount, hops: trace.hops + audit.trace.hops }
+          : audit.trace;
+      }
       if (currentChatId(getCtx()) !== chatIdAtStart) {
         notifyStatus('聊天已切换，已取消本次大纲更新');
         return { ok: false, reason: 'chat-changed' };
@@ -238,7 +229,7 @@ export async function runAutoOutlineNow({ reason = 'manual', userPrompt = '' } =
       throw new Error(injected.error || '写入世界书失败');
     }
 
-    const traceHtml = buildLoreTraceDetailsHtml(bundle.trace);
+    const traceHtml = buildLoreTraceDetailsHtml(trace);
     const roomText = traceHtml ? `${traceHtml}\n\n${finalText}` : finalText;
     appendToOutlineRoom(api, getCtx(), roomText);
     await refreshActivePlotGuides(getCtx());
