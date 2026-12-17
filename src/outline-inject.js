@@ -374,6 +374,129 @@ async function linkWorldbookToCurrentCharacter(operation) {
   }
 }
 
+// ── 世界书解析/创建：兼容含《》、空格的角色名，以及创建后短暂读不到、酒馆改名保存的情况 ──
+const resolvedBookNames = new Map();
+let plotBookRetryDelays = [300, 450, 600, 800, 1000, 1200];
+let plotBookSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 仅供离线测试：缩短重试间隔并替换等待函数。 */
+export function __setPlotBookTiming({ delays, sleep } = {}) {
+  if (Array.isArray(delays)) plotBookRetryDelays = delays;
+  if (typeof sleep === "function") plotBookSleep = sleep;
+}
+
+// 与酒馆保存世界书文件名时的清理规则对齐：去掉文件名非法字符与控制字符、合并空白、去掉结尾的点和空格。
+export function normalizeBookName(name) {
+  return String(name ?? "")
+    .normalize("NFC")
+    .replace(/[\/\\?<>:*|"\u0000-\u001f\u0080-\u009f]/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/[. ]+$/, "")
+    .trim()
+    .toLowerCase();
+}
+
+async function listExistingBookNames(api) {
+  const names = new Set();
+  const add = (value) => {
+    const list = Array.isArray(value) ? value : (value && typeof value === "object" ? Object.values(value) : []);
+    for (const item of list) {
+      const n = typeof item === "string" ? item : (item?.name || item?.file_id || item?.id);
+      if (typeof n === "string" && n) names.add(n);
+    }
+  };
+  const pwin = (typeof window !== "undefined" && (window.parent || window)) || {};
+  const sources = [api, pwin.TavernHelper, pwin.TavernHelper_API_ACU, getPublicContext()];
+  for (const src of sources) {
+    if (!src) continue;
+    for (const fn of ["getWorldbookNames", "getLorebooks"]) {
+      if (typeof src[fn] === "function") {
+        try { add(await src[fn]()); } catch { /* 忽略单个来源失败 */ }
+      }
+    }
+    try { add(src.world_names); } catch { /* ignore */ }
+  }
+  try { add(pwin.world_names); } catch { /* ignore */ }
+  return [...names];
+}
+
+async function findExistingBookName(api, wanted) {
+  const target = normalizeBookName(wanted);
+  const names = await listExistingBookNames(api);
+  if (names.includes(wanted)) return { name: wanted, names };
+  const hit = names.find((n) => normalizeBookName(n) === target);
+  return { name: hit || null, names };
+}
+
+function isBookMissingError(error) {
+  return String(error?.message || "").includes("未能找到世界书");
+}
+
+/**
+ * 解析或创建「<角色>-剧情指导」世界书（手动与自动注入共用）：
+ * 1. 先按原名读取；读不到时先按「清理后的名字」查找已存在的同名书，避免重复创建；
+ * 2. 确实没有才创建；创建后短暂读不到时按退避重试，并重新按清理后的名字查找酒馆实际保存的名字；
+ * 3. 解析成功后 operation.bookName 会改为真实书名，后续读写与角色关联都用它。
+ */
+export async function resolveOrCreatePlotBook(operation, { signal = null } = {}) {
+  const { api } = operation;
+  const wanted = operation.bookName;
+  const remembered = resolvedBookNames.get(wanted);
+  const tryRead = async (name) => {
+    operation.bookName = name;
+    return readEntries(operation);
+  };
+
+  try {
+    return await tryRead(remembered || wanted);
+  } catch (error) {
+    if (!isBookMissingError(error)) throw error;
+  }
+
+  let found = await findExistingBookName(api, wanted);
+  if (found.name) {
+    const entries = await tryRead(found.name);
+    resolvedBookNames.set(wanted, found.name);
+    return entries;
+  }
+
+  if (typeof api.createLorebook !== "function") {
+    operation.bookName = wanted;
+    throw new Error("世界书「" + wanted + "」不存在，当前 Helper 不支持创建世界书。没有改动任何已有内容。");
+  }
+  operation.bookName = wanted;
+  assertTarget(operation.target);
+  const created = await api.createLorebook(wanted);
+  if (created !== true) {
+    throw new Error("创建世界书「" + wanted + "」失败：辅助 API 没有确认创建成功，已停止添加条目，没有覆盖任何已有内容。");
+  }
+
+  for (let attempt = 0; attempt <= plotBookRetryDelays.length; attempt++) {
+    if (signal?.aborted) throw new DOMException("已取消", "AbortError");
+    found = await findExistingBookName(api, wanted);
+    const candidates = [...new Set([found.name, wanted].filter(Boolean))];
+    for (const name of candidates) {
+      try {
+        const entries = await tryRead(name);
+        resolvedBookNames.set(wanted, name);
+        return entries;
+      } catch (error) {
+        if (!isBookMissingError(error)) throw error;
+      }
+    }
+    if (attempt < plotBookRetryDelays.length) await plotBookSleep(plotBookRetryDelays[attempt]);
+  }
+
+  operation.bookName = wanted;
+  const names = found.names || [];
+  const shown = names.length
+    ? "当前能看到的世界书有：" + names.slice(0, 12).map((n) => "「" + n + "」").join("") + (names.length > 12 ? "等 " + names.length + " 本" : "")
+    : "当前读不到任何世界书列表";
+  throw new Error(
+    "已请求创建世界书「" + wanted + "」，但稍后仍读取不到它（酒馆可能把名字改了或还没刷新完）。" + shown +
+    "。没有覆盖任何已有内容；请稍等几秒刷新页面后重试，或手动新建一本同名世界书。",
+  );
+}
 export async function injectOutlineToWorldInfo(content, anchorMsg) {
   let operation = null;
   let lockedBook = null;
@@ -395,23 +518,12 @@ export async function injectOutlineToWorldInfo(content, anchorMsg) {
     if (!api) throw new Error("辅助 API 不可用：同一 Helper 必须具备完整的世界书读写能力");
     operation = { api, bookName, target, tagName, content: extractedContent, writeAttempted: false };
 
-    let entries;
-    try {
-      entries = await readEntries(operation);
-    } catch (error) {
-      // 仅首次读取的明确“书不存在”允许创建；不能把后续写入/回读失败当成需要重建。
-      if (!error?.message?.includes("未能找到世界书")) throw error;
-      if (typeof api.createLorebook !== "function") throw new Error("世界书不存在，当前 Helper 不支持创建世界书");
-      beforeWrite(operation);
-      const created = await api.createLorebook(bookName);
-      if (created !== true) throw new Error("创建世界书失败：辅助 API 未返回 true，已停止添加条目");
-      entries = await readEntries(operation);
-    }
+    let entries = await resolveOrCreatePlotBook(operation);
     const selectedPlots = plotSnapshot(entries);
     let choice = "create";
     if (selectedPlots.length) {
       choice = await showInlineChoicePanel(anchorMsg,
-        "世界书「" + bookName + "」已有 " + selectedPlots.length + " 个剧情条目，请选择操作方式",
+        "世界书「" + operation.bookName + "」已有 " + selectedPlots.length + " 个剧情条目，请选择操作方式",
         [
           { label: "新建条目", value: "create", variant: "primary" },
           { label: "覆盖最新", value: "overwrite", variant: "secondary" },
@@ -458,17 +570,33 @@ export async function readActivePlotGuides(ctxOverride = null) {
   const ctx = ctxOverride || getPublicContext();
   const name = typeof ctx?.name2 === "string" ? ctx.name2.trim() : "";
   if (!name) return [];
-  const bookName = name + "-剧情指导";
+  const wantedName = name + "-剧情指导";
+  let bookName = resolvedBookNames.get(wantedName) || wantedName;
   let entries = null;
   const api = getPlotAPI();
-  if (api && typeof api.getLorebookEntries === "function") {
-    try { entries = await api.getLorebookEntries(bookName); } catch { entries = null; }
-  }
-  if (!Array.isArray(entries) && ctx && typeof ctx.loadWorldInfo === "function") {
+  const readBook = async (book) => {
+    let found = null;
+    if (api && typeof api.getLorebookEntries === "function") {
+      try { found = await api.getLorebookEntries(book); } catch { found = null; }
+    }
+    if (!Array.isArray(found) && ctx && typeof ctx.loadWorldInfo === "function") {
+      try {
+        const wi = await ctx.loadWorldInfo(book);
+        found = Array.isArray(wi) ? wi : Object.values(wi?.entries || {});
+      } catch { found = null; }
+    }
+    return Array.isArray(found) ? found : null;
+  };
+  entries = await readBook(bookName);
+  if (!entries && api) {
+    // 酒馆可能把名字清理后保存：按清理后的名字找到真实书名再读（只读，不创建）
     try {
-      const wi = await ctx.loadWorldInfo(bookName);
-      entries = Array.isArray(wi) ? wi : Object.values(wi?.entries || {});
-    } catch { entries = null; }
+      const hit = await findExistingBookName(api, wantedName);
+      if (hit.name && hit.name !== bookName) {
+        entries = await readBook(hit.name);
+        if (entries) { bookName = hit.name; resolvedBookNames.set(wantedName, hit.name); }
+      }
+    } catch { /* ignore */ }
   }
   if (!Array.isArray(entries)) return [];
   return getPlotEntries(entries)
@@ -508,17 +636,7 @@ export async function autoInjectOutlineToWorldInfo(content, { tagName: preferred
     if (!api) return { ok: false, error: "世界书读写接口不可用" };
     operation = { api, bookName, target, tagName, content: extractedContent, writeAttempted: false };
 
-    let entries;
-    try {
-      entries = await readEntries(operation);
-    } catch (error) {
-      if (!error?.message?.includes("未能找到世界书")) throw error;
-      if (typeof api.createLorebook !== "function") throw new Error("当前环境不支持创建世界书");
-      beforeWrite(operation);
-      const created = await api.createLorebook(bookName);
-      if (created !== true) throw new Error("创建世界书失败");
-      entries = await readEntries(operation);
-    }
+    let entries = await resolveOrCreatePlotBook(operation);
     assertTarget(target);
     assertUniquePlotUids(entries);
     const plots = getPlotEntries(entries);
@@ -527,7 +645,7 @@ export async function autoInjectOutlineToWorldInfo(content, { tagName: preferred
     const createdOk = await createPlotEntry(operation, entries, makePlotEntry(extractedContent, comment));
     if (!createdOk) return { ok: false, error: "写入世界书条目失败" };
     await linkWorldbookToCurrentCharacter(operation);
-    return { ok: true, bookName, comment, tagName, content: extractedContent };
+    return { ok: true, bookName: operation.bookName, comment, tagName, content: extractedContent };
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   } finally {
