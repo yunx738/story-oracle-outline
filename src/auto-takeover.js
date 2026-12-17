@@ -25,6 +25,7 @@ let lastStatusText = '待机中';
 let unsubscribeRewrite = null;
 const statusListeners = new Set();
 const eventSubscriptions = [];
+const settlingFloors = new Set();
 
 function notifyStatus(text) {
   if (typeof text === 'string' && text) lastStatusText = text;
@@ -182,9 +183,20 @@ export async function runAutoOutlineNow({ reason = 'manual', userPrompt = '' } =
       ? [{ role: 'system', content: bundle.system }, ...bundle.messages]
       : bundle.messages;
 
+    let lastProgressAt = 0;
+    const reportStreamCount = (stepLabel, partial) => {
+      const now = Date.now();
+      if (now - lastProgressAt < 250) return;
+      lastProgressAt = now;
+      const len = String(partial || '').length;
+      if (len > 0) notifyStatus(`${stepLabel}（已输出 ${len} 字）…`);
+    };
+
     const draftText = await api.run(plannerMessages, {
       modeId: 'outline',
+      stream: true,
       signal: controller?.signal,
+      onDelta: (partial) => reportStreamCount(cfg.independentAudit ? '第 1/2 步：正在起草大纲初稿' : '正在生成大纲', partial),
     });
     if (currentChatId(getCtx()) !== chatIdAtStart) {
       notifyStatus('聊天已切换，已取消本次大纲更新');
@@ -205,9 +217,12 @@ export async function runAutoOutlineNow({ reason = 'manual', userPrompt = '' } =
         transcript: bundle.transcript || '',
         userRequest: promptText,
       });
+      lastProgressAt = 0;
       finalRaw = await api.run(reviewMessages, {
         modeId: 'outlineAudit',
+        stream: true,
         signal: controller?.signal,
+        onDelta: (partial) => reportStreamCount('第 2/2 步：正在独立复核修订', partial),
       });
       if (currentChatId(getCtx()) !== chatIdAtStart) {
         notifyStatus('聊天已切换，已取消本次大纲更新');
@@ -277,38 +292,44 @@ export async function handleFloorSettled(floorIndex, { type = 'normal', fromAuto
   }
 
   const state = ensureChatState(ctx);
-  // 幂等去重：只对新推进的真实楼层计数，切 swipe/重掷同一楼层不重复计轮
-  if (idx <= state.lastCountedFloor) {
+  // 幂等去重 + 并发锁：同一楼层在同一次事件波内（如 MESSAGE_RECEIVED 与 AutoRewriteAPI 同时到达）绝不重复计数或并发触发
+  const floorKey = `${currentChatId(ctx)}:${idx}`;
+  if (idx <= state.lastCountedFloor || settlingFloors.has(floorKey)) {
     return { triggered: false, reason: 'already-counted' };
   }
+  settlingFloors.add(floorKey);
   state.lastCountedFloor = idx;
 
-  const guides = await refreshActivePlotGuides(ctx);
-  const hasActiveChapterOutline = guides.some((g) => (g.tagName || 'plot_outline').toLowerCase() === 'plot_outline');
+  try {
+    const guides = await refreshActivePlotGuides(ctx);
+    const hasActiveChapterOutline = guides.some((g) => (g.tagName || 'plot_outline').toLowerCase() === 'plot_outline');
 
-  if (!hasActiveChapterOutline) {
-    // 尚无首章大纲：严格遵守开局延后轮数（warmupTurns）保护
-    if (cfg.warmupTurns === 0) {
-      notifyStatus('自动更新已开启（等待手动创建首章大纲后再自动续写）');
-      return { triggered: false, reason: 'warmup-manual-first' };
+    if (!hasActiveChapterOutline) {
+      // 尚无首章大纲：严格遵守开局延后轮数（warmupTurns）保护
+      if (cfg.warmupTurns === 0) {
+        notifyStatus('自动更新已开启（等待手动创建首章大纲后再自动续写）');
+        return { triggered: false, reason: 'warmup-manual-first' };
+      }
+      const completed = countCompletedExchanges(ctx.chat);
+      if (completed < cfg.warmupTurns) {
+        notifyStatus(`开局延后保护中（已完成 ${completed}/${cfg.warmupTurns} 轮对话）`);
+        return { triggered: false, reason: 'warmup-guard' };
+      }
+      const result = await runAutoOutlineNow({ reason: 'auto' });
+      return { triggered: true, result };
     }
-    const completed = countCompletedExchanges(ctx.chat);
-    if (completed < cfg.warmupTurns) {
-      notifyStatus(`开局延后保护中（已完成 ${completed}/${cfg.warmupTurns} 轮对话）`);
-      return { triggered: false, reason: 'warmup-guard' };
+
+    state.chapterTurns = (Number(state.chapterTurns) || 0) + 1;
+    if (state.chapterTurns < cfg.intervalTurns) {
+      notifyStatus(`当前章节已推进 ${state.chapterTurns}/${cfg.intervalTurns} 轮`);
+      return { triggered: false, reason: 'interval-not-reached' };
     }
+
     const result = await runAutoOutlineNow({ reason: 'auto' });
     return { triggered: true, result };
+  } finally {
+    settlingFloors.delete(floorKey);
   }
-
-  state.chapterTurns = (Number(state.chapterTurns) || 0) + 1;
-  if (state.chapterTurns < cfg.intervalTurns) {
-    notifyStatus(`当前章节已推进 ${state.chapterTurns}/${cfg.intervalTurns} 轮`);
-    return { triggered: false, reason: 'interval-not-reached' };
-  }
-
-  const result = await runAutoOutlineNow({ reason: 'auto' });
-  return { triggered: true, result };
 }
 
 export function installAutoTakeover(api) {
@@ -370,6 +391,7 @@ export function uninstallAutoTakeover() {
   try { activeAbort?.abort?.(); } catch { /* ignore */ }
   activeAbort = null;
   running = false;
+  settlingFloors.clear();
   unsubscribeRewrite?.();
   unsubscribeRewrite = null;
   const ctx = getCtx();

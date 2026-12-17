@@ -363,22 +363,51 @@ function setLiveStatusText(text) {
   } catch { /* ignore */ }
 }
 
-export async function buildOutlineSend(userText, ctx, api) {
+export async function buildOutlineSend(userText, ctx, api, sendHooks = {}) {
+  const signal = sendHooks?.signal || null;
+  const emitStatus = (text) => {
+    setLiveStatusText(text);
+    try { sendHooks?.onStatus?.(text); } catch { /* ignore */ }
+  };
+
+  if (signal?.aborted) {
+    throw new DOMException('已取消生成', 'AbortError');
+  }
+
   const bundle = await buildOutlineRequestBundle(userText, ctx, api, {
     forBackground: false,
-    onStatus: setLiveStatusText,
+    signal,
+    onStatus: emitStatus,
   });
+
+  if (signal?.aborted) {
+    throw new DOMException('已取消生成', 'AbortError');
+  }
+
   const traceNote = bundle.trace
-    ? `（已调用 LoreCodex 检索${bundle.trace.corpusName ? `《${bundle.trace.corpusName}》` : '原著'}，查询 ${bundle.trace.queries.length} 项、命中 ${bundle.trace.sceneCount} 段原文）`
+    ? `（已调用 LoreCodex 检索${bundle.trace.corpusName ? `《${bundle.trace.corpusName}》` : '原著'}，命中 ${bundle.trace.sceneCount} 段原文）`
     : '';
   if (bundle.pluginSettings.independentAudit && typeof api?.run === 'function') {
-    setLiveStatusText(`第 1/2 步：正在用大纲编写模型起草初稿…${traceNote}`);
-    // 第1次调用：用「大纲编写模型」(modeId: 'outline') 起草初稿
+    emitStatus(`第 1/2 步：正在用大纲编写模型起草初稿…${traceNote}`);
+    // 第1次调用：用「大纲编写模型」(modeId: 'outline') 流式起草初稿，实时预览在气泡内且支持随时中止
     const plannerMessages = bundle.system
       ? [{ role: 'system', content: bundle.system }, ...bundle.messages]
       : bundle.messages;
-    const draftOutline = await api.run(plannerMessages, { modeId: 'outline' });
-    setLiveStatusText(`第 2/2 步：独立复核模型正在流式审稿定稿…${traceNote}`);
+    const draftOutline = await api.run(plannerMessages, {
+      modeId: 'outline',
+      stream: true,
+      signal,
+      onDelta: (partial) => {
+        const preview = String(partial || '');
+        try {
+          sendHooks?.onStreamPreview?.(`【第 1/2 步 · 正在起草大纲初稿…】${traceNote}\n\n${preview}`);
+        } catch { /* ignore */ }
+      },
+    });
+    if (signal?.aborted) {
+      throw new DOMException('已取消生成', 'AbortError');
+    }
+    emitStatus(`第 2/2 步：独立复核模型正在流式审稿定稿…${traceNote}`);
     // 第2次调用：交由故事神谕原生流式输出，用「独立复核模型」(connMode: 'outlineAudit') 审稿定稿
     const auditorMessages = buildIndependentReviewMessages({
       draftOutline,
@@ -393,7 +422,7 @@ export async function buildOutlineSend(userText, ctx, api) {
     });
     return { system: '', messages: auditorMessages, connMode: 'outlineAudit' };
   }
-  setLiveStatusText(`大纲编写模型正在流式输出…${traceNote}`);
+  emitStatus(`大纲编写模型正在流式输出…${traceNote}`);
   return { system: bundle.system, messages: bundle.messages, connMode: 'outline' };
 }
 
