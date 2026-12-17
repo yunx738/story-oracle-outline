@@ -243,7 +243,7 @@ export async function runAutoOutlineNow({ reason = 'manual', userPrompt = '' } =
       try { liveCtx.saveChat?.(); } catch { /* ignore */ }
     }
 
-    const msg = `大纲已更新并写入「${injected.comment}」`;
+    const msg = `大纲已更新并写入「${injected.comment}」${injected.notice ? `（${injected.notice}）` : ''}`;
     notifyStatus(msg);
     showToast(msg, 'success');
     return { ok: true, comment: injected.comment, bookName: injected.bookName, tagName: injected.tagName, text: finalText };
