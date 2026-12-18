@@ -9,7 +9,7 @@ import { getOutlineModeState } from './mode-compat.js';
 import { getOutlinePresetState, outlinePresetStatusText } from './preset-status.js';
 import { getOutlinePluginSettings } from './settings.js';
 import { extractTagNameFromTemplate } from './tags.js';
-import { buildIndependentReviewMessages, buildLoreOrchestrationSection, LORE_REACT_INSTRUCTION, patchDirectiveForPreAndTag, readFateDirectorActiveArc, readLoreMetadataContext, runPlannerWithLoreTools } from './orchestrator.js';
+import { buildIndependentReviewMessages, buildLoreOrchestrationSection, buildLoreReactInstruction, patchDirectiveForPreAndTag, readFateDirectorActiveArc, readLoreMetadataContext, runPlannerWithLoreTools, stripLoreCalls } from './orchestrator.js';
 import { showToast } from './toast.js';
 
 // 内置破限的正文是本体模块内部的冻结常量（BUILTIN_JB_CORE / BUILTIN_JB_TAIL），不在酒馆
@@ -241,9 +241,10 @@ export async function buildOutlineRequestBundle(userText, ctx, api, { signal = n
 
   // 0 次模型请求：读取原著卷幕目录、文风与当前进度；是否查书由大纲模型自己决定（见 runPlannerWithLoreTools）
   const loreMeta = await readLoreMetadataContext({ ctx, lookaheadSteps: pluginSettings.lookaheadSteps });
+  // 本卡的「检索原作 / 参考灵感小说」开关在 loreMeta.modes 里
   const { loreCtx, corpusName } = loreMeta;
   const fateArc = readFateDirectorActiveArc(ctx);
-  const loreSection = buildLoreOrchestrationSection(loreCtx, { templateId, fateArc });
+  const loreSection = buildLoreOrchestrationSection(loreCtx, { templateId, fateArc, inspirations: loreMeta.inspirations, canonActive: loreMeta.canonActive });
   if (loreSection) parts.push(loreSection);
 
   let cardSection = '';
@@ -367,10 +368,13 @@ function withSystemNote(messages, text) {
 
 const EVIDENCE_HEADER = '=== LoreCodex 司书检索模型查到的原著原文、人物设定与伏笔资料 ===';
 
-const AUDIT_LORE_NOTE = `## 复核时如需再核对原著
+function buildAuditLoreNote(meta) {
+  if (!meta?.canonActive) return '';
+  return `## 复核时如需再核对原著
 若发现初稿中某位人物的言行或某处伏笔可能与原著冲突，而上方资料尚未覆盖，可以只输出一次：
-<lore_call>{"queries": ["需要核对的具体问题"]}</lore_call>
+<lore_call>{"role": "canon", "queries": ["需要核对的具体问题"]}</lore_call>
 拿到检索结果后再输出 <pre> 复核说明与最终大纲；资料已足够就不要调用。`;
+}
 
 function plannerBaseMessages(bundle) {
   return bundle.system
@@ -378,8 +382,24 @@ function plannerBaseMessages(bundle) {
     : bundle.messages;
 }
 
+function plannerLoreArgs(bundle) {
+  const meta = bundle.loreMeta;
+  return {
+    loreApi: meta.loreApi,
+    meta,
+    corpusId: meta.corpusId,
+    corpusName: meta.corpusName,
+    currentOrder: meta.currentOrder,
+    transcriptTail: bundle.transcriptTail,
+  };
+}
+
+function assertDraftNotEmpty(text) {
+  if (!String(text || '').trim()) throw new Error('大纲编写模型没有返回有效的大纲初稿，请重试');
+}
+
 /**
- * 第 1 步：大纲编写模型起草。书库可用时，在同一段对话里由模型自己决定是否查书（ReAct），
+ * 第 1 步：大纲编写模型起草。资料可用时，在同一段对话里由模型自己决定是否查书（ReAct），
  * 查书结果回填后继续写；全程流式回显、可中止。
  */
 export async function runOutlineDraft(bundle, api, { signal = null, onStatus = null, onPreview = null, stepLabel = '第 1/2 步 · 正在起草大纲初稿…' } = {}) {
@@ -388,17 +408,13 @@ export async function runOutlineDraft(bundle, api, { signal = null, onStatus = n
   if (meta?.toolsEnabled) {
     const res = await runPlannerWithLoreTools({
       api,
-      loreApi: meta.loreApi,
-      messages: withSystemNote(base, LORE_REACT_INSTRUCTION),
+      ...plannerLoreArgs(bundle),
+      messages: withSystemNote(base, buildLoreReactInstruction(meta)),
       modeId: 'outline',
-      corpusId: meta.corpusId,
-      corpusName: meta.corpusName,
-      currentOrder: meta.currentOrder,
       signal,
       onStatus,
       onPreview,
       stepLabel,
-      transcriptTail: bundle.transcriptTail,
     });
     return { text: res.text, trace: res.trace, evidenceText: res.evidenceText };
   }
@@ -408,7 +424,7 @@ export async function runOutlineDraft(bundle, api, { signal = null, onStatus = n
     signal,
     onDelta: (partial) => { try { onPreview?.(`【${stepLabel}】${String(partial || '')}`); } catch { /* ignore */ } },
   });
-  return { text: String(text || ''), trace: null, evidenceText: '' };
+  return { text: stripLoreCalls(text), trace: null, evidenceText: '' };
 }
 
 export function buildAuditLoreSection(bundle, evidenceText) {
@@ -417,37 +433,43 @@ export function buildAuditLoreSection(bundle, evidenceText) {
     : bundle.loreSection;
 }
 
-/**
- * 第 2 步（后台自动更新用）：独立复核模型审稿；允许最多 1 次补查原著。
- */
-export async function runOutlineAudit(bundle, api, draft, { signal = null, onStatus = null, onPreview = null, userRequest = '', stepLabel = '第 2/2 步 · 正在独立复核修订…' } = {}) {
+function auditMessagesFor(bundle, draftText, evidenceText, userRequest) {
+  const meta = bundle.loreMeta;
   const messages = buildIndependentReviewMessages({
-    draftOutline: draft.text,
+    draftOutline: draftText,
     tagName: bundle.tagName,
     templateContent: bundle.templateContent,
-    loreSection: buildAuditLoreSection(bundle, draft.evidenceText),
+    loreSection: buildAuditLoreSection(bundle, evidenceText),
     cardSection: bundle.cardSection,
     worldInfo: bundle.worldInfo,
     mvuStat: bundle.mvuStat,
     transcript: bundle.transcript,
-    userRequest: userRequest || bundle.input,
+    userRequest,
+    inspirationReview: Boolean(meta?.inspirationActive || meta?.inspirations?.length),
   });
+  const note = buildAuditLoreNote(meta);
+  return { messages, note };
+}
+
+/**
+ * 第 2 步（后台自动更新用）：独立复核模型审稿；原作检索开启时允许最多 1 次补查。
+ */
+export async function runOutlineAudit(bundle, api, draft, { signal = null, onStatus = null, onPreview = null, userRequest = '', stepLabel = '第 2/2 步 · 正在独立复核修订…' } = {}) {
+  assertDraftNotEmpty(draft.text);
+  const { messages, note } = auditMessagesFor(bundle, draft.text, draft.evidenceText, userRequest || bundle.input);
   const meta = bundle.loreMeta;
-  if (meta?.toolsEnabled) {
+  if (meta?.canonActive && note) {
     const res = await runPlannerWithLoreTools({
       api,
-      loreApi: meta.loreApi,
-      messages: withSystemNote(messages, AUDIT_LORE_NOTE),
+      ...plannerLoreArgs(bundle),
+      meta: { ...meta, inspirationActive: false },
+      messages: withSystemNote(messages, note),
       modeId: 'outlineAudit',
-      corpusId: meta.corpusId,
-      corpusName: meta.corpusName,
-      currentOrder: meta.currentOrder,
       signal,
       onStatus,
       onPreview,
       stepLabel,
       maxHops: 1,
-      transcriptTail: bundle.transcriptTail,
     });
     return { text: res.text, trace: res.trace };
   }
@@ -457,7 +479,7 @@ export async function runOutlineAudit(bundle, api, draft, { signal = null, onSta
     signal,
     onDelta: (partial) => { try { onPreview?.(`【${stepLabel}】${String(partial || '')}`); } catch { /* ignore */ } },
   });
-  return { text: String(text || ''), trace: null };
+  return { text: stripLoreCalls(text), trace: null };
 }
 
 export async function buildOutlineSend(userText, ctx, api, sendHooks = {}) {
@@ -480,30 +502,22 @@ export async function buildOutlineSend(userText, ctx, api, sendHooks = {}) {
     emitStatus('第 1/2 步：正在用大纲编写模型起草初稿…');
     const draft = await runOutlineDraft(bundle, api, { signal, onStatus: emitStatus, onPreview: preview });
     abortIfNeeded();
+    assertDraftNotEmpty(draft.text);
     emitStatus('第 2/2 步：独立复核模型正在流式审稿定稿…');
-    // 第2次调用交给故事神谕原生流式输出（独立复核模型）；初稿阶段查到的原著资料一并带给复核模型
-    const auditorMessages = buildIndependentReviewMessages({
-      draftOutline: draft.text,
-      tagName: bundle.tagName,
-      templateContent: bundle.templateContent,
-      loreSection: buildAuditLoreSection(bundle, draft.evidenceText),
-      cardSection: bundle.cardSection,
-      worldInfo: bundle.worldInfo,
-      mvuStat: bundle.mvuStat,
-      transcript: bundle.transcript,
-      userRequest: bundle.input,
-    });
-    return { system: '', messages: meta?.toolsEnabled ? withSystemNote(auditorMessages, AUDIT_LORE_NOTE) : auditorMessages, connMode: 'outlineAudit' };
+    // 第2次调用交给故事神谕原生流式输出（独立复核模型）；初稿阶段查到的资料一并带给复核模型
+    const { messages, note } = auditMessagesFor(bundle, draft.text, draft.evidenceText, bundle.input);
+    return { system: '', messages: meta?.canonActive && note ? withSystemNote(messages, note) : messages, connMode: 'outlineAudit' };
   }
 
-  // 未开独立复核：最终输出由故事神谕原生流式生成；书库可用时把查书说明交给它，
+  // 未开独立复核：最终输出由故事神谕原生流式生成；资料可用时把查书说明交给它，
   // 故事神谕会在同一段对话里原生处理模型发出的 lore_call（无需额外预调用，也不会重复生成）。
   emitStatus('大纲编写模型正在流式输出…');
   if (meta?.toolsEnabled) {
+    const instruction = buildLoreReactInstruction(meta);
     if (bundle.system) {
-      return { system: `${bundle.system}\n\n${LORE_REACT_INSTRUCTION}`, messages: bundle.messages, connMode: 'outline' };
+      return { system: `${bundle.system}\n\n${instruction}`, messages: bundle.messages, connMode: 'outline' };
     }
-    return { system: '', messages: withSystemNote(bundle.messages, LORE_REACT_INSTRUCTION), connMode: 'outline' };
+    return { system: '', messages: withSystemNote(bundle.messages, instruction), connMode: 'outline' };
   }
   return { system: bundle.system, messages: bundle.messages, connMode: 'outline' };
 }

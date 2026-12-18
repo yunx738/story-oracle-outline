@@ -6,7 +6,7 @@ import { getTemplateStorageStatus } from './storage.js';
 import { handleTagFix } from './message-actions.js';
 import { LOG_PREFIX, OUTLINE_INCLUDE_ALL_CHAT_KEY, OUTLINE_INCLUDE_PLOT_GUIDES_KEY } from './constants.js';
 import { notifyOutlineHistoryChanged } from './mode-compat.js';
-import { getOutlinePluginSettings, subscribeOutlineSettings, updateOutlinePluginSettings } from './settings.js';
+import { getLoreModes, getOutlinePluginSettings, subscribeOutlineSettings, updateLoreModes, updateOutlinePluginSettings } from './settings.js';
 import { getAutoTakeoverStatus, runAutoOutlineNow, subscribeAutoTakeoverStatus } from './auto-takeover.js';
 import { getLoreCodexAPI } from './orchestrator.js';
 import { showToast } from './toast.js';
@@ -356,6 +356,59 @@ export function refreshOutlineBarConnections(api = boundApi, root = globalThis.d
   });
 }
 
+function renderLoreModeControls(root, corpora, loreAvailable) {
+  const modes = getLoreModes();
+  const canonBtn = root.querySelector('#so-outline-canon-toggle');
+  if (canonBtn) {
+    canonBtn.textContent = modes.enableCanonLookup ? '检索原作：已开启' : '检索原作：已关闭';
+    canonBtn.classList.toggle('is-on', modes.enableCanonLookup);
+    canonBtn.setAttribute('aria-pressed', String(modes.enableCanonLookup));
+  }
+  const inspireBtn = root.querySelector('#so-outline-inspire-toggle');
+  if (inspireBtn) {
+    inspireBtn.textContent = modes.enableInspirationLookup ? '参考灵感小说：已开启' : '参考灵感小说：已关闭';
+    inspireBtn.classList.toggle('is-on', modes.enableInspirationLookup);
+    inspireBtn.setAttribute('aria-pressed', String(modes.enableInspirationLookup));
+  }
+  const addSel = root.querySelector('#so-outline-inspire-add');
+  if (addSel) {
+    addSel.innerHTML = '';
+    addOption(addSel, '', loreAvailable ? '选择一本已导入的小说…' : '未检测到 LoreCodex 扩展', true);
+    for (const item of corpora) {
+      if (!item?.id || modes.inspirationCorpusIds.includes(String(item.id))) continue;
+      addOption(addSel, String(item.id), `《${item.name || item.id}》`);
+    }
+    addSel.value = '';
+    addSel.disabled = !loreAvailable;
+  }
+  const list = root.querySelector('#so-outline-inspire-list');
+  if (list) {
+    list.innerHTML = '';
+    for (const id of modes.inspirationCorpusIds) {
+      const hit = corpora.find((c) => String(c.id) === id);
+      const chip = document.createElement('span');
+      chip.className = 'so-outline-chip';
+      chip.dataset.id = id;
+      const label = document.createElement('span');
+      label.textContent = `《${hit?.name || id}》`;
+      chip.appendChild(label);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'so-outline-chip-remove';
+      remove.title = '移除这本灵感小说';
+      remove.textContent = '×';
+      remove.dataset.id = id;
+      remove.addEventListener('click', () => {
+        const cur = getLoreModes();
+        updateLoreModes({ inspirationCorpusIds: cur.inspirationCorpusIds.filter((x) => x !== id) });
+        void refreshOutlineBarLore(root);
+      });
+      chip.appendChild(remove);
+      list.appendChild(chip);
+    }
+  }
+  return modes;
+}
 export async function refreshOutlineBarLore(root = globalThis.document) {
   if (!root || typeof root.querySelector !== 'function') return;
   const corpusSel = root.querySelector('#so-outline-lore-corpus');
@@ -376,6 +429,7 @@ export async function refreshOutlineBarLore(root = globalThis.document) {
       maxOrderInput.disabled = true;
     }
     if (refreshBtn) refreshBtn.disabled = false;
+    renderLoreModeControls(root, [], false);
     if (statusEl) statusEl.textContent = '未检测到 LoreCodex 扩展（仅按当前角色卡与世界书编写大纲）';
     return;
   }
@@ -414,6 +468,8 @@ export async function refreshOutlineBarLore(root = globalThis.document) {
     corpusSel.disabled = false;
   }
 
+  const modes = renderLoreModeControls(root, corpora, true);
+
   if (maxOrderInput) {
     const rawMax = binding?.maxOrder ?? binding?.effectiveMaxOrder;
     if (globalThis.document?.activeElement !== maxOrderInput) {
@@ -439,6 +495,8 @@ export async function refreshOutlineBarLore(root = globalThis.document) {
         : '当前故事进度：自动（全书原文开放查阅）';
       statusEl.textContent = `已连接 LoreCodex：《${bookName}》（${arcText} · ${ceilText}）`;
     }
+    if (!modes.enableCanonLookup) statusEl.textContent = '原作检索已关闭（已选的原作书库保留，但本卡写大纲时不会去查原作）';
+    if (modes.enableInspirationLookup && !modes.inspirationCorpusIds.length) statusEl.textContent += '；已开启参考灵感小说，请先添加一本';
   }
 }
 
@@ -517,11 +575,20 @@ export function buildOutlineBar(barEl, api) {
     '<div class="so-outline-lore-box">' +
     '<div class="so-outline-model-head"><span>原著书库（LoreCodex 联动）</span>' +
     '<button type="button" class="so-outline-mini-btn" id="so-outline-lore-refresh" title="刷新 LoreCodex 原著书库列表"><i class="fa-solid fa-rotate"></i> 刷新书库</button></div>' +
+    '<div class="so-outline-row so-outline-lore-toggles">' +
+    '<button type="button" class="so-outline-mini-btn so-outline-toggle-btn is-on" id="so-outline-canon-toggle" aria-pressed="true" title="开启后，写大纲时可去查原作（同人角色卡用）">检索原作：已开启</button>' +
+    '<button type="button" class="so-outline-mini-btn so-outline-toggle-btn" id="so-outline-inspire-toggle" aria-pressed="false" title="开启后，写大纲时可学习名作的构思手法（原创角色卡用，也可和原作一起用）">参考灵感小说：已关闭</button>' +
+    '</div>' +
     '<div class="so-outline-lore-grid">' +
     '<label class="so-field"><span>绑定原著书库</span><select id="so-outline-lore-corpus"></select></label>' +
     '<label class="so-field" title="标明当前故事推进到了原著哪一章（仅用于区分「已发生」与「后续原著」，全书原文对大纲模型完全开放以核对伏笔，留空表示自动）"><span>当前故事所处章节序</span><input type="number" id="so-outline-lore-maxorder" min="0" step="1" placeholder="自动"></label>' +
     '</div>' +
     '<div id="so-outline-lore-status" class="so-outline-storage-status" role="status"></div>' +
+    '<div class="so-outline-inspire-box">' +
+    '<label class="so-field"><span>添加灵感参考小说</span><select id="so-outline-inspire-add"></select></label>' +
+    '<div id="so-outline-inspire-list" class="so-outline-chip-list"></div>' +
+    '<div class="so-outline-model-hint">灵感参考小说只用来学习名作怎样铺垫、推进矛盾与转折，不会照搬其中的人名、设定和桥段；可同时挂载多本。每个角色卡各自记住自己的设置。</div>' +
+    '</div>' +
     '</div>' +
     '<div class="so-outline-auto-box">' +
     '<div class="so-outline-row so-outline-auto-btns">' +
@@ -567,6 +634,21 @@ export function buildOutlineBar(barEl, api) {
     else showToast('请在故事神谕右上角齿轮中配置连接与模型', 'info');
   });
 
+  barEl.querySelector('#so-outline-canon-toggle').addEventListener('click', () => {
+    updateLoreModes({ enableCanonLookup: !getLoreModes().enableCanonLookup });
+    void refreshOutlineBarLore(barEl);
+  });
+  barEl.querySelector('#so-outline-inspire-toggle').addEventListener('click', () => {
+    updateLoreModes({ enableInspirationLookup: !getLoreModes().enableInspirationLookup });
+    void refreshOutlineBarLore(barEl);
+  });
+  barEl.querySelector('#so-outline-inspire-add').addEventListener('change', (e) => {
+    const id = String(e.target.value || '');
+    if (!id) return;
+    const cur = getLoreModes();
+    if (!cur.inspirationCorpusIds.includes(id)) updateLoreModes({ inspirationCorpusIds: [...cur.inspirationCorpusIds, id] });
+    void refreshOutlineBarLore(barEl);
+  });
   barEl.querySelector('#so-outline-lore-refresh').addEventListener('click', () => {
     void refreshOutlineBarLore(barEl);
   });

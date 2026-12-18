@@ -13,12 +13,44 @@ export const DEFAULT_OUTLINE_SETTINGS = Object.freeze({
   lookaheadSteps: 2,
 });
 
+export const DEFAULT_LORE_MODES = Object.freeze({
+  enableCanonLookup: true,
+  enableInspirationLookup: false,
+  inspirationCorpusIds: Object.freeze([]),
+});
+
 const listeners = new Set();
 
 function clampInt(value, min, max, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+export function normalizeLoreModes(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const ids = Array.isArray(src.inspirationCorpusIds) ? src.inspirationCorpusIds : [];
+  return {
+    enableCanonLookup: src.enableCanonLookup !== false,
+    enableInspirationLookup: src.enableInspirationLookup === true,
+    inspirationCorpusIds: [...new Set(ids.map((x) => String(x ?? '').trim()).filter(Boolean))].slice(0, 12),
+  };
+}
+
+// 按角色（头像文件名优先，其次角色名；群聊按群 ID）区分「检索原作 / 参考灵感小说」设置。
+export function characterModeKey(ctx) {
+  if (!ctx || typeof ctx !== 'object') return '_default';
+  if (ctx.groupId) return 'group:' + String(ctx.groupId);
+  const avatar = ctx.characters?.[ctx.characterId]?.avatar || ctx.avatar;
+  const name = typeof ctx.name2 === 'string' ? ctx.name2.trim() : '';
+  return String(avatar || name || '_default');
+}
+
+function normalizeLoreModesMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const key of Object.keys(raw).slice(0, 300)) out[key] = normalizeLoreModes(raw[key]);
+  return out;
 }
 
 export function normalizeOutlineSettings(raw = {}) {
@@ -29,6 +61,7 @@ export function normalizeOutlineSettings(raw = {}) {
     warmupTurns: clampInt(src.warmupTurns, 0, 20, DEFAULT_OUTLINE_SETTINGS.warmupTurns),
     intervalTurns: clampInt(src.intervalTurns, 1, 30, DEFAULT_OUTLINE_SETTINGS.intervalTurns),
     lookaheadSteps: clampInt(src.lookaheadSteps, 0, 8, DEFAULT_OUTLINE_SETTINGS.lookaheadSteps),
+    loreModesByChar: normalizeLoreModesMap(src.loreModesByChar),
   };
 }
 
@@ -84,4 +117,21 @@ export function subscribeOutlineSettings(listener) {
   if (typeof listener !== 'function') return () => {};
   listeners.add(listener);
   return () => { listeners.delete(listener); };
+}
+
+/** 读取当前角色的「检索原作 / 参考灵感小说」设置；从未设置过的角色使用默认值（检索原作开、灵感小说关）。 */
+export function getLoreModes(ctxOverride = null) {
+  const ctx = ctxOverride || getStContext();
+  const all = getOutlinePluginSettings(ctx).loreModesByChar || {};
+  const key = characterModeKey(ctx);
+  return normalizeLoreModes(all[key] || DEFAULT_LORE_MODES);
+}
+
+export function updateLoreModes(patch = {}, ctxOverride = null) {
+  const ctx = ctxOverride || getStContext();
+  const current = getOutlinePluginSettings(ctx);
+  const key = characterModeKey(ctx);
+  const merged = normalizeLoreModes({ ...(current.loreModesByChar?.[key] || DEFAULT_LORE_MODES), ...(patch || {}) });
+  updateOutlinePluginSettings({ loreModesByChar: { ...(current.loreModesByChar || {}), [key]: merged } }, ctx);
+  return merged;
 }

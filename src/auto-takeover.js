@@ -5,7 +5,7 @@
 // 3. 后台调用故事神谕所选的「大纲编写模型」(outline) 与「独立复核模型」(outlineAudit)，将定稿写入「<角色>-剧情指导」并同步记录到神谕大纲房间；
 // 4. 暴露 globalThis.StoryOracleOutlineAPI 供 LoreCodex 与 SillyTavern-Auto-Rewrite 只读读取当前激活大纲。
 import { LOG_PREFIX } from './constants.js';
-import { getOutlinePluginSettings } from './settings.js';
+import { getLoreModes, getOutlinePluginSettings, updateLoreModes } from './settings.js';
 import { buildOutlineRequestBundle, runOutlineAudit, runOutlineDraft } from './prompt.js';
 import { buildLoreTraceDetailsHtml, normalizeReviewedOutput } from './orchestrator.js';
 import { autoInjectOutlineToWorldInfo, readActivePlotGuides } from './outline-inject.js';
@@ -248,6 +248,10 @@ export async function runAutoOutlineNow({ reason = 'manual', userPrompt = '' } =
     showToast(msg, 'success');
     return { ok: true, comment: injected.comment, bookName: injected.bookName, tagName: injected.tagName, text: finalText };
   } catch (error) {
+    if (error?.name === 'AbortError') {
+      notifyStatus('已取消本次大纲更新');
+      return { ok: false, reason: 'aborted' };
+    }
     const errMsg = error?.message || String(error);
     notifyStatus('大纲更新未完成：' + errMsg);
     showToast('大纲生成失败：' + errMsg, 'warning');
@@ -306,7 +310,9 @@ export async function handleFloorSettled(floorIndex, { type = 'normal', fromAuto
         notifyStatus(`开局延后保护中（已完成 ${completed}/${cfg.warmupTurns} 轮对话）`);
         return { triggered: false, reason: 'warmup-guard' };
       }
+      if (idx < (Number(state.retryAfterFloor) || 0)) return { triggered: false, reason: 'retry-backoff' };
       const result = await runAutoOutlineNow({ reason: 'auto' });
+      if (!result?.ok && result?.reason !== 'busy') state.retryAfterFloor = idx + 4;
       return { triggered: true, result };
     }
 
@@ -317,6 +323,8 @@ export async function handleFloorSettled(floorIndex, { type = 'normal', fromAuto
     }
 
     const result = await runAutoOutlineNow({ reason: 'auto' });
+    // 失败后不要每一轮都重试（会反复消耗额度）：退回到 2 轮之后再试
+    if (!result?.ok && result?.reason !== 'busy') state.chapterTurns = Math.max(0, cfg.intervalTurns - 2);
     return { triggered: true, result };
   } finally {
     settlingFloors.delete(floorKey);
@@ -334,6 +342,8 @@ export function installAutoTakeover(api) {
     refreshActivePlotGuides,
     runAutoOutlineNow,
     getSettings: () => getOutlinePluginSettings(),
+    getLoreModes: () => getLoreModes(getCtx()),
+    setLoreModes: (patch) => updateLoreModes(patch, getCtx()),
   };
   globalThis.StoryOracleOutlineAPI = publicApi;
   globalThis[API_SYMBOL] = publicApi;

@@ -415,3 +415,29 @@
     max-height: 30vh;
   }
 }
+
+/* 检索原作 / 参考灵感小说 */
+.so-outline-lore-toggles { flex-wrap: wrap; gap: 6px; }
+.so-outline-inspire-box { display: flex; flex-direction: column; gap: 6px; }
+.so-outline-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.so-outline-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 9px;
+  border-radius: 999px;
+  font-size: 0.78em;
+  border: 1px solid color-mix(in srgb, var(--so-outline-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--so-outline-accent) 10%, transparent);
+}
+.so-outline-chip-remove {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 1em;
+  line-height: 1;
+  padding: 0 5px;
+  border-radius: 999px;
+}
+.so-outline-chip-remove:hover { background: rgba(255, 255, 255, 0.15); }

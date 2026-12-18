@@ -8,6 +8,7 @@
 // 3. 兼容读取命运织机（Fate-Director）当前活跃章节进度（使用 stageIndex ?? currentBeatIdx ?? 0）。
 import { SANDBOX_DIRECTOR_EXTRA_GUIDANCE, SANDBOX_DIRECTOR_TEMPLATE_ID } from './builtin-templates.js';
 import { sanitizePreBlock, supplementTagsForName } from './tags.js';
+import { getLoreModes, normalizeLoreModes } from './settings.js';
 
 export function getLoreCodexAPI() {
   try {
@@ -119,54 +120,118 @@ export function buildLoreTraceDetailsHtml(trace) {
 
 const MAX_LORE_TOOL_HOPS = 2;
 
-export const LORE_REACT_INSTRUCTION = `## 查阅原著的方法（按需使用，不需要就不要查）
-上方已给出原著的卷幕目录与原作者写法特征。在正式动笔写大纲前，请先对照目录、人物设定与当前对话进展，想清楚：
-1. 当前故事处在原著哪个节点，接下来打算怎样编排过渡；
-2. 需要核对哪些后续章节的伏笔细节、人物秘密或原著对话，以免前后冲突。
-凡需要查阅原著具体内容，请先单独输出（不要夹带其他文字）：
-<lore_call>{"queries": ["具体检索问题1（当前进度）", "具体检索问题2（后续伏笔或人物细节核对）"]}</lore_call>
-系统会交给 LoreCodex 检索模型在全书中查找（含后续章节原文），并把结果返回给你；拿到结果后如仍需追查，最多可再调用 1 次，否则直接按大纲模板输出完整大纲。若无需查阅，直接输出大纲即可。`;
+export const INSPIRATION_GUIDE = `## 灵感参考小说的用法
+上方列出的「灵感参考小说」不是本故事的世界观，也不是本故事的原著。请只学习名作是怎样铺设悬念、怎样用日常小事引出心理张力、怎样安排人物立场的碰撞与转折的节奏；严禁照抄其中的人物姓名、世界设定，也不要把具体桥段换个名字直接搬进来。
+所有新情节都要完全立足于当前角色卡人物的性格、经历、关系与眼下的处境，原创出真正属于这些角色的故事。`;
 
-export const LORE_DECISION_INSTRUCTION = `## 本轮只做一件事：决定是否需要查阅原著
-请对照上方原著卷幕目录与当前对话进展，判断写大纲前是否需要核对原著具体内容（当前进度的原文、人物言行，或后续章节的伏笔与人物底牌）。
-- 需要：只输出 <lore_call>{"queries": ["具体检索问题1", "具体检索问题2"]}</lore_call>；
-- 不需要：只输出 <lore_done/>。
-本轮不要写大纲。`;
+export const INSPIRATION_WITH_CANON_GUIDE = `同时开启了原作检索与灵感参考时：以原作的世界观、人物设定和后续剧情线为底线（不与后续剧情冲突，不提前上演后续情节），灵感小说只用来丰富中间过渡情节的构思手法。`;
 
-/**
- * 读取书库元数据（0 次模型请求）：卷幕目录、原作者文风、当前进度。
- */
-export async function readLoreMetadataContext({ ctx = null, lookaheadSteps = 2 } = {}) {
-  const loreApi = getLoreCodexAPI();
-  if (!loreApi) return { loreApi: null, loreCtx: null, corpusId: '', corpusName: '', currentOrder: null, toolsEnabled: false };
-  let binding = null;
-  try { binding = typeof loreApi.getBindingState === 'function' ? loreApi.getBindingState() : null; } catch { /* ignore */ }
-  const corpusId = binding?.activeCorpusId || '';
-  const currentOrder = binding?.effectiveMaxOrder ?? binding?.maxOrder ?? null;
-  const loreCtx = await readZeroLlmPlanningMetadata(loreApi, { corpusId, currentOrder, lookaheadSteps });
-  const resolvedId = loreCtx?.corpusId || corpusId;
-  const corpusName = loreCtx?.corpusName || binding?.activeCorpusName || '';
-  const toolsEnabled = Boolean(resolvedId && typeof loreApi.askLibrarian === 'function');
-  return { loreApi, loreCtx, corpusId: resolvedId, corpusName, currentOrder, toolsEnabled };
+/** 按当前开关生成“怎样查书”的说明（只写已开启的部分）。 */
+export function buildLoreReactInstruction(meta = {}) {
+  const canon = Boolean(meta.canonActive);
+  const inspiration = Boolean(meta.inspirationActive);
+  if (!canon && !inspiration) return '';
+  const lines = ['## 查阅资料的方法（按需使用，不需要就不要查）'];
+  lines.push('上方已给出资料目录与写法特征。在正式动笔写大纲前，请先对照目录、人物设定与当前对话进展，想清楚接下来打算怎样编排过渡，以及还需要核对什么。');
+  lines.push('凡需要查阅具体内容，请先单独输出（不要夹带其他文字）。每一种资料各写一条，可以同时写两条：');
+  if (canon) {
+    lines.push('- 查原作（全书可查，含后续章节原文，用来核对当前进度、人物言行、后续伏笔与人物底牌）：');
+    lines.push('<lore_call>{"role": "canon", "queries": ["具体检索问题1（当前进度）", "具体检索问题2（后续伏笔或人物细节核对）"]}</lore_call>');
+  }
+  if (inspiration) {
+    lines.push('- 查灵感参考小说（只学名作的构思手法，不照搬人名、设定和桥段；corpusId 可选，不写则默认第一本）：');
+    lines.push('<lore_call>{"role": "inspiration", "corpusId": "可选", "queries": ["这类矛盾或这种氛围，名作是怎样铺垫、推进和转折的"]}</lore_call>');
+  }
+  lines.push('系统会交给 LoreCodex 检索模型去查，并把结果返回给你；拿到结果后如仍需追查，最多可再查 1 次，否则直接按大纲模板输出完整大纲。若无需查阅，直接输出大纲即可。');
+  return lines.join('\n');
 }
 
-/** 解析模型输出的 <lore_call>{"queries":[...]}</lore_call>。 */
-export function parseLoreCalls(text) {
-  const queries = [];
+/**
+ * 读取书库元数据（0 次模型请求）：卷幕目录、原作者文风、当前进度，以及灵感参考小说的目录与构思笔记。
+ * 开关来自当前角色的「检索原作 / 参考灵感小说」设置；两者都关闭时完全不读取、不查书。
+ */
+export async function readLoreMetadataContext({ ctx = null, lookaheadSteps = 2, modes = null } = {}) {
+  const cfg = normalizeLoreModes(modes || getLoreModes(ctx));
+  const empty = {
+    loreApi: null, loreCtx: null, corpusId: '', corpusName: '', currentOrder: null,
+    modes: cfg, canonActive: false, inspirationActive: false, inspirations: [], toolsEnabled: false,
+  };
+  if (!cfg.enableCanonLookup && !(cfg.enableInspirationLookup && cfg.inspirationCorpusIds.length)) return empty;
+  const loreApi = getLoreCodexAPI();
+  if (!loreApi) return empty;
+  let binding = null;
+  try { binding = typeof loreApi.getBindingState === 'function' ? loreApi.getBindingState() : null; } catch { /* ignore */ }
+  const boundId = binding?.activeCorpusId || '';
+  const currentOrder = binding?.effectiveMaxOrder ?? binding?.maxOrder ?? null;
+  const inspirationIds = cfg.enableInspirationLookup ? cfg.inspirationCorpusIds : [];
+  let meta = null;
+  if (typeof loreApi.getPlanningMetadata === 'function') {
+    try {
+      meta = await loreApi.getPlanningMetadata({
+        corpusId: boundId || undefined,
+        currentOrder: currentOrder ?? undefined,
+        lookaheadSteps,
+        enableCanon: cfg.enableCanonLookup,
+        enableInspiration: cfg.enableInspirationLookup,
+        inspirationCorpusIds: inspirationIds,
+      });
+      if (meta && meta.enabled === false && !(Array.isArray(meta.inspirations) && meta.inspirations.length)) meta = null;
+    } catch (error) {
+      console.warn('[故事神谕·大纲版] 读取 LoreCodex 本地元数据失败:', error);
+    }
+  }
+  let loreCtx = meta;
+  if (loreCtx && !cfg.enableCanonLookup) {
+    // 原作检索已关闭：绝不把原作目录、文风或进度边界当成本卡的设定带进提示词
+    loreCtx = { ...loreCtx, corpusId: '', corpusName: '', bookOverviewText: '', authorStyle: null, temporalGate: null, orchestrationBlockText: '' };
+  }
+  const corpusId = cfg.enableCanonLookup ? (meta?.corpusId || boundId) : '';
+  const corpusName = cfg.enableCanonLookup ? (meta?.corpusName || binding?.activeCorpusName || '') : '';
+  const inspirations = Array.isArray(meta?.inspirations) ? meta.inspirations : [];
+  const canAsk = typeof loreApi.askLibrarian === 'function';
+  const canonActive = Boolean(cfg.enableCanonLookup && corpusId && canAsk);
+  const inspirationActive = Boolean(cfg.enableInspirationLookup && inspirationIds.length && canAsk);
+  return {
+    loreApi, loreCtx, corpusId, corpusName,
+    currentOrder: cfg.enableCanonLookup ? currentOrder : null,
+    modes: cfg, canonActive, inspirationActive, inspirations,
+    toolsEnabled: canonActive || inspirationActive,
+  };
+}
+
+/**
+ * 解析模型输出的 <lore_call>。支持 {"role":"canon|inspiration","corpusId":"","queries":[...]}；
+ * 不写 role 时：原作检索开启则按 canon，否则按 inspiration。被关闭的类型会被忽略。
+ * 返回按类型合并后的调用列表：[{ role, corpusId, queries }]。
+ */
+export function parseLoreCalls(text, { canonActive = true, inspirationActive = false } = {}) {
+  const merged = new Map();
   const regex = /<lore_call>([\s\S]*?)<\/lore_call>/gi;
   let m;
   while ((m = regex.exec(String(text || ''))) !== null) {
     const body = m[1].trim();
     if (!body) continue;
+    let role = '';
+    let corpusId = '';
+    let list = [];
     try {
       const parsed = JSON.parse(body);
-      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.queries) ? parsed.queries : (parsed?.query ? [parsed.query] : []));
-      for (const q of list) if (typeof q === 'string' && q.trim()) queries.push(q.trim());
+      role = typeof parsed?.role === 'string' ? parsed.role.trim().toLowerCase() : '';
+      corpusId = typeof parsed?.corpusId === 'string' ? parsed.corpusId.trim() : '';
+      list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.queries) ? parsed.queries : (parsed?.query ? [parsed.query] : []));
     } catch {
-      if (body.length <= 240 && !body.startsWith('{')) queries.push(body);
+      if (body.length <= 240 && !body.startsWith('{')) list = [body];
     }
+    if (role !== 'canon' && role !== 'inspiration') role = canonActive ? 'canon' : 'inspiration';
+    if ((role === 'canon' && !canonActive) || (role === 'inspiration' && !inspirationActive)) continue;
+    const queries = list.filter((q) => typeof q === 'string' && q.trim()).map((q) => q.trim());
+    if (!queries.length) continue;
+    const key = role === 'inspiration' ? `inspiration:${corpusId}` : 'canon';
+    const entry = merged.get(key) || { role, corpusId, queries: [] };
+    entry.queries = [...new Set([...entry.queries, ...queries])].slice(0, 4);
+    merged.set(key, entry);
   }
-  return [...new Set(queries)].slice(0, 4);
+  return [...merged.values()].slice(0, 2);
 }
 
 export function stripLoreCalls(text) {
@@ -176,16 +241,23 @@ export function stripLoreCalls(text) {
     .trim();
 }
 
+function progressText(ev) {
+  if (typeof ev === 'string') return ev;
+  if (!ev || typeof ev !== 'object') return '';
+  return String(ev.summary || ev.message || ev.status || ev.query || '');
+}
+
 /**
  * 同一段对话里的 ReAct 查书循环：模型自己决定是否发出 <lore_call>，
- * 系统执行 LoreCodexAPI.askLibrarian（LoreCodex 自己配置的检索流程，全书、带实时进度），
- * 结果回填后让同一个模型继续，最多 maxHops 次查书。全程流式回显、可随时中止。
- * decisionOnly=true 时，若首轮没有查书调用则不保留输出（用于需要把最终输出交给上层流式生成的场景）。
+ * 系统执行 LoreCodexAPI.askLibrarian（LoreCodex 自己配置的检索流程，带实时进度），
+ * 结果回填后让同一个模型继续，最多 maxHops 次查书（同一轮里原作 + 灵感各最多一条）。全程流式回显、可随时中止。
+ * meta 为 readLoreMetadataContext 的结果（含 canonActive / inspirationActive / modes）。
  */
 export async function runPlannerWithLoreTools({
   api,
   loreApi,
   messages,
+  meta = {},
   modeId = 'outline',
   corpusId = '',
   corpusName = '',
@@ -196,13 +268,16 @@ export async function runPlannerWithLoreTools({
   stepLabel = '',
   maxHops = MAX_LORE_TOOL_HOPS,
   transcriptTail = '',
-  decisionOnly = false,
 } = {}) {
   const convo = [...messages];
-  const trace = { corpusName, engineUsed: '', queries: [], sceneCount: 0, hops: 0 };
+  const canonActive = meta.canonActive !== undefined ? meta.canonActive : true;
+  const inspirationActive = Boolean(meta.inspirationActive);
+  const inspirationIds = meta.modes?.inspirationCorpusIds || [];
+  const trace = { corpusName, engineUsed: '', queries: [], sceneCount: 0, hops: 0, roles: [] };
   const evidence = [];
   let forced = false;
   const prefix = stepLabel ? `【${stepLabel}】` : '';
+  const result = (text, raw) => ({ text: stripLoreCalls(text), raw, trace, evidenceText: evidence.join('\n\n'), usedTools: trace.hops > 0, messages: convo });
 
   for (let guard = 0; guard < maxHops + 2; guard++) {
     if (signal?.aborted) throw new DOMException('已取消生成', 'AbortError');
@@ -212,21 +287,16 @@ export async function runPlannerWithLoreTools({
       signal,
       onDelta: (partial) => {
         const text = String(partial || '');
-        if (/<lore_call>/i.test(text)) {
-          onPreview?.(`${prefix}🎬 大纲模型正在构思查书方向…\n${text.slice(text.search(/<lore_call>/i), text.search(/<lore_call>/i) + 400)}`);
-        } else {
-          onPreview?.(`${prefix}${text}`);
-        }
+        const at = text.search(/<lore_call>/i);
+        if (at >= 0) onPreview?.(`${prefix}🎬 大纲模型正在构思查书方向…\n${text.slice(at, at + 400)}`);
+        else onPreview?.(`${prefix}${text}`);
       },
     }) || '');
 
-    const queries = parseLoreCalls(reply);
-    if (!queries.length) {
-      return { text: stripLoreCalls(reply), raw: reply, trace, evidenceText: evidence.join('\n\n'), usedTools: trace.hops > 0, messages: convo };
-    }
-    if (forced || trace.hops >= maxHops) {
-      // 查书次数已用完：不再执行，要求直接输出
-      if (forced) return { text: stripLoreCalls(reply), raw: reply, trace, evidenceText: evidence.join('\n\n'), usedTools: trace.hops > 0, messages: convo };
+    const calls = parseLoreCalls(reply, { canonActive, inspirationActive });
+    if (!calls.length) return result(reply, reply);
+    if (forced) return result(reply, reply);
+    if (trace.hops >= maxHops) {
       forced = true;
       convo.push({ role: 'assistant', content: reply });
       convo.push({ role: 'user', content: '查书次数已用完，请不要再调用 lore_call，直接基于已有资料输出完整结果。' });
@@ -234,47 +304,55 @@ export async function runPlannerWithLoreTools({
     }
 
     trace.hops += 1;
-    trace.queries.push(...queries);
-    const shown = queries.join('；').slice(0, 120);
-    onStatus?.(`正在调用 LoreCodex 检索${corpusName ? `《${corpusName}》` : '原著'}：「${shown}」…`);
-    onPreview?.(`${prefix}📚 LoreCodex 司书检索中：${shown}`);
+    const blocks = [];
+    for (const call of calls) {
+      const roleLabel = call.role === 'inspiration' ? '灵感参考小说' : (corpusName ? `《${corpusName}》` : '原作');
+      const shown = call.queries.join('；').slice(0, 120);
+      onStatus?.(`正在调用 LoreCodex 检索${roleLabel}：「${shown}」…`);
+      onPreview?.(`${prefix}📚 LoreCodex 司书检索中（${roleLabel}）：${shown}`);
+      trace.queries.push(...call.queries);
+      if (!trace.roles.includes(call.role)) trace.roles.push(call.role);
 
-    let libRes = null;
-    try {
-      libRes = await loreApi.askLibrarian({
-        queries,
-        purpose: 'outline',
-        corpusId: corpusId || undefined,
-        currentOrder: currentOrder ?? undefined,
-        recentChatOverride: transcriptTail || undefined,
-        onProgress: (ev) => {
-          const txt = typeof ev === 'string' ? ev : (ev?.summary || ev?.message || ev?.status || '');
-          if (!txt) return;
-          onStatus?.(`LoreCodex 检索：${txt}`);
-          onPreview?.(`${prefix}📚 LoreCodex 司书检索中：${txt}\n查询：${queries.join('；')}`);
-        },
-        signal,
-      });
-    } catch (error) {
-      if (error?.name === 'AbortError' || signal?.aborted) throw error;
-      console.warn('[故事神谕·大纲版] LoreCodex.askLibrarian 执行失败:', error);
+      let libRes = null;
+      try {
+        libRes = await loreApi.askLibrarian({
+          queries: call.queries,
+          role: call.role,
+          purpose: 'outline',
+          corpusId: call.role === 'inspiration' ? (call.corpusId || inspirationIds[0] || undefined) : (corpusId || undefined),
+          inspirationCorpusIds: call.role === 'inspiration' ? inspirationIds : undefined,
+          currentOrder: call.role === 'canon' ? (currentOrder ?? undefined) : undefined,
+          recentChatOverride: transcriptTail || undefined,
+          onProgress: (ev) => {
+            const txt = progressText(ev);
+            if (!txt) return;
+            onStatus?.(`LoreCodex 检索：${txt}`);
+            onPreview?.(`${prefix}📚 LoreCodex 司书检索中（${roleLabel}）：${txt}\n查询：${call.queries.join('；')}`);
+          },
+          signal,
+        });
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted) throw error;
+        console.warn('[故事神谕·大纲版] LoreCodex.askLibrarian 执行失败:', error);
+      }
+      const formatted = formatLibrarianResponse(libRes && libRes.ok !== false ? libRes : null);
+      trace.engineUsed = formatted.engineUsed || trace.engineUsed;
+      trace.sceneCount += formatted.sceneCount;
+      if (call.role === 'canon' && libRes?.corpusName) trace.corpusName = libRes.corpusName;
+      const body = formatted.text || '（本次未检索到相关片段）';
+      blocks.push(`【${call.role === 'inspiration' ? '灵感参考小说检索结果' : '原作检索结果'}】\n${body}`);
+      if (formatted.text) evidence.push(`【${call.role === 'inspiration' ? '灵感参考小说' : '原作'}】\n${formatted.text}`);
     }
-    const formatted = formatLibrarianResponse(libRes && libRes.ok !== false ? libRes : null);
-    trace.engineUsed = formatted.engineUsed || trace.engineUsed;
-    trace.sceneCount += formatted.sceneCount;
-    if (libRes?.corpusName) trace.corpusName = libRes.corpusName;
-    if (formatted.text) evidence.push(formatted.text);
 
     convo.push({ role: 'assistant', content: reply });
     convo.push({
       role: 'user',
-      content: `【LoreCodex 检索返回结果】\n${formatted.text || '（本次未检索到相关片段）'}\n\n${decisionOnly ? '若还需补查另一处伏笔可再调用一次 lore_call，否则只输出 <lore_done/>，本轮不要写大纲。' : '请基于以上原著资料继续（若还需补查另一处伏笔可再调用一次 lore_call，否则直接输出正式结果）。'}`,
+      content: `【LoreCodex 检索返回结果】\n${blocks.join('\n\n')}\n\n请基于以上资料继续（若还需补查可再调用一次 lore_call，否则直接输出正式结果）。`,
     });
   }
-  return { text: '', raw: '', trace, evidenceText: evidence.join('\n\n'), usedTools: trace.hops > 0, messages: convo };
+  return result('', '');
 }
-
-export function buildLoreOrchestrationSection(loreCtx, { templateId = '', fateArc = null, activeLookupText = '' } = {}) {
+export function buildLoreOrchestrationSection(loreCtx, { templateId = '', fateArc = null, activeLookupText = '', inspirations = [], canonActive = false } = {}) {
   const blocks = [];
 
   if (loreCtx) {
@@ -313,6 +391,16 @@ export function buildLoreOrchestrationSection(loreCtx, { templateId = '', fateAr
         blocks.push(`=== LoreCodex 原作进度、防冲突与写作风格参考 ===\n${parts.join('\n\n')}`);
       }
     }
+  }
+
+  if (Array.isArray(inspirations) && inspirations.length) {
+    const list = inspirations.map((item) => {
+      const parts = [`《${item.corpusName || item.corpusId || '未命名'}》`];
+      if (item.overviewText) parts.push(`结构目录：\n${String(item.overviewText).trim()}`);
+      if (item.craftNotes) parts.push(`构思与节奏笔记：\n${String(item.craftNotes).trim()}`);
+      return parts.join('\n');
+    }).join('\n\n');
+    blocks.push(`=== 灵感参考小说（仅供学习名作的构思手法，不是本故事的世界观）===\n${list}\n\n${INSPIRATION_GUIDE}${canonActive ? `\n${INSPIRATION_WITH_CANON_GUIDE}` : ''}`);
   }
 
   if (typeof activeLookupText === 'string' && activeLookupText.trim()) {
@@ -368,6 +456,7 @@ export function buildIndependentReviewMessages({
   mvuStat = '',
   transcript = '',
   userRequest = '',
+  inspirationReview = false,
 }) {
   const safeTag = tagName || 'plot_outline';
   const systemParts = [
@@ -380,6 +469,7 @@ export function buildIndependentReviewMessages({
 4. **核查剧情进度边界、伏笔一致性与原作多视角脉络**：对照当前故事所处章节序与 LoreCodex 查到的全书原著原文（包含后续章节的完整原文），一方面核对本阶段埋下的伏笔、道具、人物秘密是否与后续原著原文完全一致、绝不冲突；另一方面严查初稿有没有偷懒把后续章节才会出现的重要情节、关键揭秘或终局高潮提前搬进本章！若是过渡阶段，必须改为合乎情理的过渡铺垫；遇到 {{user}} 不在场的原作多视角情节，若 {{user}} 并未实质改变起因前提，须如实还原原作脉络与人物各自选择。
 5. **核查写作风格、事件规模与前文自然衔接**：检查事件规模是否与原作者写作风格一致——若原作偏向第一人称细腻内心活动、察言观色、顾及现场气氛与言外之意（例如《春物》这类作品），严查初稿有没有把原本含蓄的日常拉扯写成生硬夸张的冲突或过早挑明未说破的心思，若有则改回贴合日常氛围与潜台词试探的安排；核对开场是否自然承接前文刚结束时的场景余温，删去节外生枝的无关新支线。
 
+${inspirationReview ? '6. **检查是否生搬硬套灵感小说**：本次大纲参考了灵感小说。若初稿只是把灵感小说的桥段换了人名硬塞进来，或者为了模仿名作的转折而扭曲了当前角色卡人物原本的性格与处境，请立即推翻并改写成完全符合当前角色设定、从当前处境里自然长出来的原创情节；其中出现的灵感小说人名、世界设定一律删除。\n' : ''}
 ## 输出格式要求（务必严格遵守）
 1. 先输出一段 800～1000 字左右的 <pre>...</pre> 独立复核说明，逐项写清初稿发现的问题与修改方式。
 2. **极其重要**：在 <pre> 与 </pre> 内部，绝对不要出现任何尖括号 < 或 >！提到任何标签或区块名称时只写纯字母或中文名（例如写 ${safeTag}、MUST、GM专用）。
@@ -409,7 +499,7 @@ export function buildIndependentReviewMessages({
 }
 
 export function normalizeReviewedOutput(rawText, tagName = 'plot_outline') {
-  const sanitized = sanitizePreBlock(String(rawText || '').trim());
+  const sanitized = sanitizePreBlock(stripLoreCalls(rawText));
   if (!sanitized) return '';
   const repaired = supplementTagsForName(sanitized, tagName);
   return repaired || sanitized;
