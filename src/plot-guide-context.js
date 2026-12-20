@@ -4,7 +4,7 @@ import { LOG_PREFIX } from './constants.js';
 
 export function getPlotGuideBookName(ctx) {
   const name = ctx && ctx.name2;
-  return typeof name === 'string' && name.trim() ? name + '-剧情指导' : '';
+  return typeof name === 'string' && name.trim() ? name.trim() + '-剧情指导' : '';
 }
 
 function isPlotGuideEntry(entry) {
@@ -32,7 +32,8 @@ async function loadPlotGuideEntries(bookName, ctx, { skipHelpers = false } = {})
   // 主动附带已尝试过 Helper 后，不再次进入同一个可能超时的读取；独立 ST 兜底仍保留。
   if (skipHelpers) return [];
   const pwin = window.parent || window;
-  const apis = [pwin.TavernHelper, pwin.TavernHelper_API_ACU].filter(Boolean);
+  const apis = [pwin.TavernHelper, window.TavernHelper, pwin.TavernHelper_API_ACU, window.TavernHelper_API_ACU]
+    .filter((api, i, arr) => api && arr.indexOf(api) === i);
   for (const api of apis) {
     if (typeof api.getLorebookEntries !== 'function') continue;
     try {
