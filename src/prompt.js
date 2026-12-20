@@ -9,7 +9,7 @@ import { getOutlineModeState } from './mode-compat.js';
 import { getOutlinePresetState, outlinePresetStatusText } from './preset-status.js';
 import { getOutlinePluginSettings } from './settings.js';
 import { extractTagNameFromTemplate } from './tags.js';
-import { buildIndependentReviewMessages, buildLoreOrchestrationSection, buildLoreReactInstruction, patchDirectiveForPreAndTag, readFateDirectorActiveArc, readLoreMetadataContext, runPlannerWithLoreTools, stripLoreCalls } from './orchestrator.js';
+import { buildIndependentReviewMessages, buildLoreOrchestrationSection, buildLoreReactInstruction, buildPacingAndBridgeSection, buildRound0LorePriorityNote, patchDirectiveForPreAndTag, readFateDirectorActiveArc, readLoreMetadataContext, runPlannerWithLoreTools, stripLoreCalls } from './orchestrator.js';
 import { showToast } from './toast.js';
 
 // 内置破限的正文是本体模块内部的冻结常量（BUILTIN_JB_CORE / BUILTIN_JB_TAIL），不在酒馆
@@ -246,6 +246,8 @@ export async function buildOutlineRequestBundle(userText, ctx, api, { signal = n
   const fateArc = readFateDirectorActiveArc(ctx);
   const loreSection = buildLoreOrchestrationSection(loreCtx, { templateId, fateArc, inspirations: loreMeta.inspirations, canonActive: loreMeta.canonActive });
   if (loreSection) parts.push(loreSection);
+  const pacingSection = buildPacingAndBridgeSection({ intervalTurns: pluginSettings.intervalTurns, tagName });
+  if (pacingSection) parts.push(pacingSection);
 
   let cardSection = '';
   try {
@@ -368,12 +370,14 @@ function withSystemNote(messages, text) {
 
 const EVIDENCE_HEADER = '=== LoreCodex 司书检索模型查到的原著原文、人物设定与伏笔资料 ===';
 
-function buildAuditLoreNote(meta) {
+function buildAuditLoreNote(meta, tagName = 'plot_outline') {
   if (!meta?.canonActive) return '';
-  return `## 复核时如需再核对原著
-若发现初稿中某位人物的言行或某处伏笔可能与原著冲突，而上方资料尚未覆盖，可以只输出一次：
-<lore_call>{"role": "canon", "queries": ["需要核对的具体问题"]}</lore_call>
-拿到检索结果后再输出 <pre> 复核说明与最终大纲；资料已足够就不要调用。`;
+  const safeTag = tagName || 'plot_outline';
+  return `## 复核阶段优先核对原著规则（高于最终模板输出要求）
+凡初稿中有任何“几天后/一段时间后”的时间跳跃、中间可能遗漏的原著事件，或尚未被上方原文资料直接证实的人物言行、设定细节与后续伏笔，必须先单独输出 1～2 条 <lore_call> 核对原著（此时暂不要输出 <pre> 或 <${safeTag}>）：
+<lore_call>{"role": "canon", "queries": ["紧邻当前时间点与初稿跳转目标之间是否存在未提到的原著事件或日程"]}</lore_call>
+<lore_call>{"role": "canon", "queries": ["需要核对的人物言行、后续伏笔或时间线边界问题"]}</lore_call>
+单轮最多可同时输出 2 条独立的 <lore_call>（分别执行两次检索）。拿到「【LoreCodex 检索返回结果】」后，或上方资料已直接证实初稿无漏事且细节无误时，再输出 <pre> 复核说明与最终 <${safeTag}>。`;
 }
 
 function plannerBaseMessages(bundle) {
@@ -409,7 +413,7 @@ export async function runOutlineDraft(bundle, api, { signal = null, onStatus = n
     const res = await runPlannerWithLoreTools({
       api,
       ...plannerLoreArgs(bundle),
-      messages: withSystemNote(base, buildLoreReactInstruction(meta)),
+      messages: withSystemNote(base, buildLoreReactInstruction(meta, { tagName: bundle.tagName, intervalTurns: bundle.pluginSettings?.intervalTurns })),
       modeId: 'outline',
       signal,
       onStatus,
@@ -446,8 +450,9 @@ function auditMessagesFor(bundle, draftText, evidenceText, userRequest) {
     transcript: bundle.transcript,
     userRequest,
     inspirationReview: Boolean(meta?.inspirationActive || meta?.inspirations?.length),
+    intervalTurns: bundle.pluginSettings?.intervalTurns,
   });
-  const note = buildAuditLoreNote(meta);
+  const note = buildAuditLoreNote(meta, bundle.tagName);
   return { messages, note };
 }
 
@@ -509,13 +514,18 @@ export async function buildOutlineSend(userText, ctx, api, sendHooks = {}) {
     return { system: '', messages: meta?.canonActive && note ? withSystemNote(messages, note) : messages, connMode: 'outlineAudit' };
   }
 
-  // 未开独立复核：最终输出由故事神谕原生流式生成；资料可用时把查书说明交给它，
-  // 故事神谕会在同一段对话里原生处理模型发出的 lore_call（无需额外预调用，也不会重复生成）。
+  // 未开独立复核：最终输出由故事神谕原生流式生成；资料可用时把查书说明放入系统提示词，
+  // 并在用户消息前追加第 0 轮优先查书规则，确保高于模板输出格式约束且支持单轮最多 2 次独立检索。
   emitStatus('大纲编写模型正在流式输出…');
   if (meta?.toolsEnabled) {
-    const instruction = buildLoreReactInstruction(meta);
+    const instruction = buildLoreReactInstruction(meta, { tagName: bundle.tagName, intervalTurns: bundle.pluginSettings?.intervalTurns });
     if (bundle.system) {
-      return { system: `${bundle.system}\n\n${instruction}`, messages: bundle.messages, connMode: 'outline' };
+      const round0Note = buildRound0LorePriorityNote(meta, bundle.tagName);
+      return {
+        system: `${bundle.system}\n\n${instruction}`,
+        messages: round0Note ? withSystemNote(bundle.messages, round0Note) : bundle.messages,
+        connMode: 'outline',
+      };
     }
     return { system: '', messages: withSystemNote(bundle.messages, instruction), connMode: 'outline' };
   }
